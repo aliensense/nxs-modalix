@@ -57,8 +57,24 @@ void kstub_mutex_init(struct mutex *lock, const char *name)
 	lock->takes = 0;
 }
 
+static struct mutex *kstub_elsewhere_lock;
+static void (*kstub_elsewhere_section)(void);
+
+void kstub_mutex_held_elsewhere(struct mutex *lock, void (*section)(void))
+{
+	kstub_elsewhere_lock = lock;
+	kstub_elsewhere_section = section;
+}
+
 void kstub_mutex_lock(struct mutex *lock, const char *func)
 {
+	if (lock == kstub_elsewhere_lock) {
+		void (*section)(void) = kstub_elsewhere_section;
+
+		kstub_elsewhere_lock = NULL;
+		kstub_elsewhere_section = NULL;
+		section();
+	}
 	if (lock->holder) {
 		fprintf(stderr, "kstub: %s takes mutex %s, which %s holds: a kernel mutex is not recursive\n",
 			func, lock->name, lock->holder);
@@ -84,6 +100,54 @@ void kstub_lockdep_assert_held(const struct mutex *lock, const char *func)
 		return;
 	fprintf(stderr, "kstub: %s asserts mutex %s held, and no one holds it\n", func, lock->name);
 	abort();
+}
+
+static void kstub_lock_abort(const char *func, const char *what, const char *name)
+{
+	fprintf(stderr, "kstub: %s %s %s: on one thread this never returns\n", func, what, name);
+	abort();
+}
+
+void kstub_down_read(struct rw_semaphore *sem, const char *func)
+{
+	if (sem->writer)
+		kstub_lock_abort(func, "reads semaphore", sem->name);
+	sem->readers++;
+}
+
+void kstub_up_read(struct rw_semaphore *sem, const char *func)
+{
+	if (!sem->readers)
+		kstub_lock_abort(func, "releases the read side of", sem->name);
+	sem->readers--;
+}
+
+void kstub_down_write(struct rw_semaphore *sem, const char *func)
+{
+	if (sem->writer || sem->readers)
+		kstub_lock_abort(func, "writes semaphore", sem->name);
+	sem->writer = true;
+}
+
+void kstub_up_write(struct rw_semaphore *sem, const char *func)
+{
+	if (!sem->writer)
+		kstub_lock_abort(func, "releases the write side of", sem->name);
+	sem->writer = false;
+}
+
+void kstub_spin_lock(spinlock_t *lock, const char *func)
+{
+	if (lock->held)
+		kstub_lock_abort(func, "takes", "a spinlock it holds");
+	lock->held = true;
+}
+
+void kstub_spin_unlock(spinlock_t *lock, const char *func)
+{
+	if (!lock->held)
+		kstub_lock_abort(func, "releases", "a spinlock no one holds");
+	lock->held = false;
 }
 
 /* ---- device-managed resources ----------------------------------------- */
@@ -207,6 +271,13 @@ static bool kstub_quirk(struct i2c_adapter *adap, const struct i2c_msg *msgs, in
 
 int i2c_transfer(struct i2c_adapter *adap, struct i2c_msg *msgs, int num)
 {
+	/* Another client waits for the holder to release the bus: its transfer goes out then. */
+	if (adap->locked && adap->other_client && adap->nr_waiting < KSTUB_WAITING_MAX) {
+		adap->waiting[adap->nr_waiting].msgs = msgs;
+		adap->waiting[adap->nr_waiting].num = num;
+		adap->nr_waiting++;
+		return num;
+	}
 	if (adap->locked)
 		adap->lock_errors++;
 	if (kstub_quirk(adap, msgs, num))
@@ -235,15 +306,120 @@ void i2c_lock_bus(struct i2c_adapter *adap, unsigned int flags)
 
 void i2c_unlock_bus(struct i2c_adapter *adap, unsigned int flags)
 {
+	unsigned int i;
+
 	(void)flags;
 	if (!adap->locked)
 		adap->lock_errors++;
 	else
 		adap->locked--;
+	if (adap->locked)
+		return;
+	for (i = 0; i < adap->nr_waiting; i++)
+		adap->xfer(adap->fake, adap->waiting[i].msgs, adap->waiting[i].num, false);
+	adap->nr_waiting = 0;
+	if (adap->released) {
+		void (*released)(struct i2c_adapter *adap) = adap->released;
+
+		adap->released = NULL;
+		released(adap);
+	}
+}
+
+/* ---- a character device and user memory ------------------------------- */
+
+struct miscdevice *kstub_misc;
+const void *kstub_user_fault;
+const void *kstub_user_fault_in;
+
+int misc_register(struct miscdevice *misc)
+{
+	if (kstub_misc)
+		return -EBUSY;
+	kstub_misc = misc;
+
+	return 0;
+}
+
+void misc_deregister(struct miscdevice *misc)
+{
+	if (kstub_misc == misc)
+		kstub_misc = NULL;
+}
+
+long compat_ptr_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+{
+	/* The test's pointers are the host's: compat_ptr() leaves them as they are. */
+	return file->f_op->unlocked_ioctl(file, cmd, arg);
+}
+
+loff_t noop_llseek(struct file *file, loff_t offset, int whence)
+{
+	(void)file;
+	(void)whence;
+
+	return offset;
+}
+
+static bool kstub_user_faults(const void *user, unsigned long n)
+{
+	const u8 *p = user;
+
+	return !p || (kstub_user_fault && (const u8 *)kstub_user_fault >= p &&
+		      (const u8 *)kstub_user_fault < p + n);
+}
+
+/* The bytes of a copy of @n at @user before @fault, @n where @fault lies outside it. */
+static unsigned long kstub_user_reach(const void *user, unsigned long n, const void *fault)
+{
+	const u8 *p = user;
+	const u8 *f = fault;
+
+	return f && f >= p && f < p + n ? (unsigned long)(f - p) : n;
+}
+
+unsigned long copy_from_user(void *to, const void __user *from, unsigned long n)
+{
+	unsigned long done = 0;
+
+	if (from) {
+		done = kstub_user_reach(from, n, kstub_user_fault);
+		if (kstub_user_reach(from, n, kstub_user_fault_in) < done)
+			done = kstub_user_reach(from, n, kstub_user_fault_in);
+		memcpy(to, from, done);
+	}
+	memset((u8 *)to + done, 0, n - done);
+
+	return n - done;
+}
+
+unsigned long copy_to_user(void __user *to, const void *from, unsigned long n)
+{
+	if (n && kstub_user_faults(to, n))
+		return n;
+	memcpy(to, from, n);
+
+	return 0;
 }
 
 /* ---- V4L2 controls ---------------------------------------------------- */
 
+void (*kstub_ctrl_added)(struct v4l2_ctrl *ctrl);
+
+/* The test's hook, as another client would meet the control once it is on its handler. */
+static struct v4l2_ctrl *kstub_ctrl_meet(struct v4l2_ctrl *ctrl)
+{
+	if (ctrl && kstub_ctrl_added)
+		kstub_ctrl_added(ctrl);
+
+	return ctrl;
+}
+
+/*
+ * A new control joins its handler under the handler's lock, as the kernel's
+ * handler_new_ref() and v4l2_ctrl_new() take it: a caller that holds the
+ * lock aborts the test, as it deadlocks in the kernel.
+ */
 static struct v4l2_ctrl *kstub_ctrl_add(struct v4l2_ctrl_handler *hdl,
 					const struct v4l2_ctrl_ops *ops, u32 id, const char *name,
 					int type, s64 min, s64 max, u64 step, s64 def)
@@ -272,8 +448,10 @@ static struct v4l2_ctrl *kstub_ctrl_add(struct v4l2_ctrl_handler *hdl,
 	ctrl->cluster = &ctrl->self;
 	ctrl->ncontrols = 1;
 	ctrl->handler = hdl;
+	mutex_lock(hdl->lock);
 	ctrl->next = hdl->ctrls;
 	hdl->ctrls = ctrl;
+	mutex_unlock(hdl->lock);
 
 	return ctrl;
 }
@@ -292,7 +470,7 @@ struct v4l2_ctrl *v4l2_ctrl_new_custom(struct v4l2_ctrl_handler *hdl,
 	ctrl->qmenu_int = cfg->qmenu_int;
 	ctrl->priv = priv;
 
-	return ctrl;
+	return kstub_ctrl_meet(ctrl);
 }
 
 struct v4l2_ctrl *v4l2_ctrl_new_std_menu_items(struct v4l2_ctrl_handler *hdl,
@@ -307,13 +485,14 @@ struct v4l2_ctrl *v4l2_ctrl_new_std_menu_items(struct v4l2_ctrl_handler *hdl,
 	ctrl->menu_skip_mask = mask;
 	ctrl->qmenu = qmenu;
 
-	return ctrl;
+	return kstub_ctrl_meet(ctrl);
 }
 
 struct v4l2_ctrl *v4l2_ctrl_new_std(struct v4l2_ctrl_handler *hdl, const struct v4l2_ctrl_ops *ops,
 				    u32 id, s64 min, s64 max, u64 step, s64 def)
 {
-	return kstub_ctrl_add(hdl, ops, id, "Standard", V4L2_CTRL_TYPE_INTEGER, min, max, step, def);
+	return kstub_ctrl_meet(kstub_ctrl_add(hdl, ops, id, "Standard", V4L2_CTRL_TYPE_INTEGER, min,
+					      max, step, def));
 }
 
 struct v4l2_ctrl *v4l2_ctrl_new_int_menu(struct v4l2_ctrl_handler *hdl,
@@ -326,7 +505,7 @@ struct v4l2_ctrl *v4l2_ctrl_new_int_menu(struct v4l2_ctrl_handler *hdl,
 	if (ctrl)
 		ctrl->qmenu_int = qmenu_int;
 
-	return ctrl;
+	return kstub_ctrl_meet(ctrl);
 }
 
 void v4l2_ctrl_cluster(unsigned int ncontrols, struct v4l2_ctrl **controls)
@@ -383,11 +562,19 @@ void kstub_send_initial_event(struct v4l2_ctrl *ctrl)
 	mutex_unlock(ctrl->handler->lock);
 }
 
-/* As the kernel's: a change of the inactive flag raises CH_FLAGS. */
+unsigned int kstub_unlocked_activations;
+
+/*
+ * As the kernel's: a change of the inactive flag raises CH_FLAGS. The
+ * kernel's assumes the handler locked (v4l2-ctrls.h): a call without the
+ * lock counts in kstub_unlocked_activations.
+ */
 void v4l2_ctrl_activate(struct v4l2_ctrl *ctrl, bool active)
 {
 	bool was = ctrl->flags & V4L2_CTRL_FLAG_INACTIVE;
 
+	if (!ctrl->handler->lock->holder)
+		kstub_unlocked_activations++;
 	if (active)
 		ctrl->flags &= ~V4L2_CTRL_FLAG_INACTIVE;
 	else

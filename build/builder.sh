@@ -14,6 +14,8 @@
 #   -m   modules: build nxs-csi2 against SiMa's headers package
 #   -c   collect the Image, its config and System.map, and the modules into OUTPUT_DIR
 #   -b   deb: nxs-modalix_<release>_arm64.deb, the released package (needs -k and -m)
+#   -d   a test build, never a release: the kernel with dynamic debug
+#        (CONFIG_DYNAMIC_DEBUG) beyond SiMa's configuration, for this run alone
 #   -h   this help
 #
 # Layout it produces:
@@ -48,6 +50,10 @@ CONTAINER_IMAGE_HINT="nxs-modalix-build"
 # the nxs host tool tells the package's kernel from SiMa's by them.
 BUILD_USER="nxs-modalix"
 BUILD_HOST="sima-${SIMA_RELEASE}"
+# A test build's configuration beyond SiMa's (-d): dynamic debug, and the
+# symbols that follow it.
+DEBUG_CONFIG="DYNAMIC_DEBUG"
+DEBUG_DRIFT="DYNAMIC_DEBUG|DYNAMIC_DEBUG_CORE|FW_LOADER_DEBUG|BT_FEATURE_DEBUG|TEST_DYNAMIC_DEBUG"
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 WORK_DIR="${WORK_DIR:-/build/work-sima-${SIMA_RELEASE}}"
@@ -59,15 +65,17 @@ MOD_BUILD="${WORK_DIR}/nxs-csi2"
 OUTPUT_DIR="${OUTPUT_DIR:-${REPO_DIR}/output}"
 JOBS="${JOBS:-$(nproc)}"
 DEB_PACKAGE="nxs-modalix"
-# The package's version is SiMa's release and the NXS version, <release>+nxs<X.Y.Z>;
-# the NXS version comes from the vendored map header, generated from the NXS
-# firmware's VERSION file, its one source.
+# The package's version is SiMa's release, the NXS version and the build's
+# Debian revision, <release>+nxs<X.Y.Z>-<n>; the NXS version comes from the
+# vendored map header, generated from the NXS firmware's VERSION file, its one
+# source. dpkg orders two builds of one release by the revision.
 MAP_HEADER="${REPO_DIR}/nxs-csi2/drivers/media/i2c/nxs-csi2-map.h"
 NXS_VERSION="$(sed -n 's/^#define[[:space:]]\{1,\}NXS_VERSION[[:space:]]\{1,\}"\([0-9]\{1,\}\.[0-9]\{1,\}\.[0-9]\{1,\}\)"$/\1/p' "${MAP_HEADER}")"
 [[ -n "${NXS_VERSION}" ]] || { echo "error: ${MAP_HEADER} carries no NXS_VERSION" >&2; exit 1; }
 DRIVER_PACKAGE="$(sed -n 's/^PACKAGE_NAME="\(.*\)"$/\1/p' "${REPO_DIR}/nxs-csi2/dkms.conf")"
 DRIVER_VERSION="$(sed -n 's/^PACKAGE_VERSION="\(.*\)"$/\1/p' "${REPO_DIR}/nxs-csi2/dkms.conf")"
-DEB_VERSION="${SIMA_RELEASE}+nxs${NXS_VERSION}"
+DEB_REVISION="1"
+DEB_VERSION="${SIMA_RELEASE}+nxs${NXS_VERSION}-${DEB_REVISION}"
 DEB_MAINTAINER="${DEB_MAINTAINER:-Aliensense <nxs@aliensense.com>}"
 # The modules the package builds, and where it installs them under /lib/modules/<release>/.
 MODULES="nxs-csi2-core.ko nxs-csi2.ko nxs-hub-route.ko"
@@ -112,6 +120,36 @@ sima_config() {
     fi
 }
 
+# The size of struct module in a module built against kernel directory $1,
+# in the work directory $2: its .gnu.linkonce.this_module section's.
+module_struct_size() {
+    local dir="${WORK_DIR}/$2"
+    rm -rf "${dir}"
+    mkdir -p "${dir}"
+    printf '#include <linux/module.h>\nMODULE_DESCRIPTION("struct module size");\nMODULE_LICENSE("GPL");\n' > "${dir}/probe.c"
+    echo 'obj-m := probe.o' > "${dir}/Kbuild"
+    make -C "$1" -s ARCH=arm64 M="${dir}" KBUILD_MODPOST_WARN=1 modules > "${dir}/build.log" 2>&1 \
+        || { cat "${dir}/build.log" >&2; echo "FATAL: no probe module builds against $1" >&2; exit 1; }
+    readelf -S -W "${dir}/probe.ko" \
+        | sed -n 's/.*\.gnu\.linkonce\.this_module[[:space:]]\{1,\}PROGBITS[[:space:]]\{1,\}[0-9a-f]\{1,\}[[:space:]]\{1,\}[0-9a-f]\{1,\}[[:space:]]\{1,\}\([0-9a-f]\{1,\}\).*/\1/p'
+}
+
+# A test build's kernel loads the modules SiMa built and the package's own,
+# which build against SiMa's headers: struct module keeps its size.
+check_debug_modules() {
+    local ours sima
+    headers
+    make -C "${TREE_DIR}" -s ARCH=arm64 LOCALVERSION="${LOCALVERSION}" modules_prepare
+    sima="$(module_struct_size "${KDIR}" probe-sima)"
+    ours="$(module_struct_size "${TREE_DIR}" probe-debug)"
+    if [ -z "${sima}" ] || [ "${ours}" != "${sima}" ]; then
+        echo "FATAL: struct module is 0x${ours} bytes in the test build and 0x${sima} in SiMa's headers:" >&2
+        echo "       the test kernel would refuse every module built for SiMa's" >&2
+        exit 1
+    fi
+    echo "struct module: 0x${ours} bytes, as in SiMa's headers"
+}
+
 build_kernel() {
     log "kernel ${KERNEL_RELEASE} from SiMa's tree at ${TREE_COMMIT:0:10}"
     sima_config
@@ -129,6 +167,10 @@ build_kernel() {
         touch "${TREE_DIR}/.nxs-patched"
     fi
     cp "${SIMA_CONFIG}" "${TREE_DIR}/.config"
+    if [ "${DO_DEBUG}" = 1 ]; then
+        log "TEST BUILD, never a release: CONFIG_${DEBUG_CONFIG} beyond SiMa's configuration"
+        "${TREE_DIR}/scripts/config" --file "${TREE_DIR}/.config" -e "${DEBUG_CONFIG}"
+    fi
     make -C "${TREE_DIR}" -s ARCH=arm64 LOCALVERSION="${LOCALVERSION}" olddefconfig
     # SiMa's configuration, the toolchain's own symbols aside (the compiler's
     # version and features, and those of a rustc SiMa's builder carried while
@@ -137,6 +179,13 @@ build_kernel() {
     local drift
     drift="$("${TREE_DIR}/scripts/diffconfig" "${SIMA_CONFIG}" "${TREE_DIR}/.config" \
         | grep -v -E '^ *[-+ ]?(CC_VERSION_TEXT|GCC_VERSION|AS_VERSION|LD_VERSION|PAHOLE_VERSION|RUSTC_[A-Z0-9_]+|CC_HAS_[A-Z0-9_]+|AS_HAS_[A-Z0-9_]+|LD_CAN_[A-Z0-9_]+|TOOLS_SUPPORT_[A-Z0-9_]+|GCC_ASM_[A-Z0-9_]+|CC_CAN_[A-Z0-9_]+) ' || true)"
+    if [ "${DO_DEBUG}" = 1 ]; then
+        grep -q "^CONFIG_${DEBUG_CONFIG}=y\$" "${TREE_DIR}/.config" \
+            || { echo "FATAL: the test build's configuration did not take CONFIG_${DEBUG_CONFIG}" >&2; exit 1; }
+        echo "the test build's configuration beyond SiMa's:"
+        echo "${drift}" | grep -E "^ *[-+ ]?(${DEBUG_DRIFT}) "
+        drift="$(echo "${drift}" | grep -v -E "^ *[-+ ]?(${DEBUG_DRIFT}) " || true)"
+    fi
     if [ -n "${drift}" ]; then
         echo "FATAL: the configuration differs from SiMa's beyond the toolchain:" >&2
         echo "${drift}" >&2
@@ -151,6 +200,9 @@ build_kernel() {
     grep -a -q -F "Linux version ${KERNEL_RELEASE} (${BUILD_USER}@${BUILD_HOST})" "${TREE_DIR}/arch/arm64/boot/Image" \
         || { echo "FATAL: the Image's banner does not name ${BUILD_USER}@${BUILD_HOST}" >&2; exit 1; }
     grep -a -o -m 1 "Linux version ${KERNEL_RELEASE} ([^)]*)" "${TREE_DIR}/arch/arm64/boot/Image"
+    if [ "${DO_DEBUG}" = 1 ]; then
+        check_debug_modules
+    fi
 }
 
 build_modules() {
@@ -230,11 +282,14 @@ Depends: kmod, udev
 Description: NXS camera modules and kernel for SiMa.ai Modalix release ${SIMA_RELEASE}
  The NXS camera door modules for kernel ${KERNEL_RELEASE}, nxs-csi2-core,
  nxs-csi2 and nxs-hub-route, prebuilt beside their DKMS source. SiMa's
- kernel of release ${SIMA_RELEASE} rebuilt with three fixes of its camera
+ kernel of release ${SIMA_RELEASE} rebuilt with four fixes of its camera
  receiver, installed into U-Boot's second boot slot beside SiMa's own. The
  udev rules of the camera buses, the capture nodes and the DMA guard, and
  the Fast DDS profile of the camera nodes.
 DEBCTL
+    if grep -q "^CONFIG_${DEBUG_CONFIG}=y\$" "${TREE_DIR}/.config"; then
+        echo " A test build, never a release: its kernel carries dynamic debug." >> "${root}/DEBIAN/control"
+    fi
     for script in preinst postinst prerm postrm; do
         sed -e "s|@KERNEL_RELEASE@|${KERNEL_RELEASE}|g" -e "s|@SIMA_RELEASE@|${SIMA_RELEASE}|g" \
             -e "s|@PACKAGE@|${DEB_PACKAGE}|g" "${REPO_DIR}/debian/${script}" > "${root}/DEBIAN/${script}"
@@ -245,8 +300,8 @@ DEBCTL
     ( cd "${OUTPUT_DIR}" && sha256sum "${DEB_PACKAGE}_${SIMA_RELEASE}_arm64.deb" )
 }
 
-DO_PRISTINE=0; DO_KERNEL=0; DO_MODULES=0; DO_COLLECT=0; DO_DEB=0; ANY=0
-while getopts "Pkmcbh" opt; do
+DO_PRISTINE=0; DO_KERNEL=0; DO_MODULES=0; DO_COLLECT=0; DO_DEB=0; DO_DEBUG=0; ANY=0
+while getopts "Pkmcbdh" opt; do
     ANY=1
     case "$opt" in
         P) DO_PRISTINE=1 ;;
@@ -254,7 +309,8 @@ while getopts "Pkmcbh" opt; do
         m) DO_MODULES=1 ;;
         c) DO_COLLECT=1 ;;
         b) DO_DEB=1 ;;
-        h) grep '^#' "$0" | head -22; exit 0 ;;
+        d) DO_DEBUG=1 ;;
+        h) grep '^#' "$0" | head -24; exit 0 ;;
         *) exit 2 ;;
     esac
 done

@@ -29,8 +29,15 @@ description: |
   a device answers, the door reports the declared mode, offers no row
   control and refuses its stream start. It reads the door once a device
   answers, and again when its description changed since, another
-  personality uploaded into the device. A door without the property waits for its map
-  before it binds.
+  personality uploaded into the device. It makes its row controls at the
+  first open of its node or stream start that finds the door read. A door
+  without the property waits for its map before it binds.
+
+  The driver runs its own commit windows on the device's doors and each
+  one a program asks for on /dev/nxs-door. On an NXS Pod that covers
+  the main door one address below the node's. The driver holds the bus from
+  a window's first read to its verdict, so no other transfer lands inside
+  it. A passive node runs no window.
 
   A passive node is a camera whose stream reaches this host while another
   host owns the bus the map answers on, the owner of the NXS Hub's control

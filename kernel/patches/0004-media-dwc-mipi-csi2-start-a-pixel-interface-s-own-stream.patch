@@ -1,0 +1,96 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aliensense <nxs@aliensense.com>
+Date: Tue, 17 Nov 2026 00:00:00 +0000
+Subject: [PATCH 4/4] media: dwc-mipi-csi2: start a pixel interface's own stream of its source
+
+The receiver routes its sink pad 0 to pixel interface n behind source pad
+2n + 1, stream n, and pixel interface n takes virtual channel n.
+dwc_csi_enable_streams() and dwc_csi_disable_streams() translate the asked
+streams from source pad 1, whatever pad is asked. A capture node of channel
+1 to 3 asks for stream n on pad 2n + 1, which pad 1 does not carry. The
+source is then started and stopped with an empty mask, and
+v4l2_subdev_enable_streams() returns 0 for it with no call. A camera on
+virtual channel 1 never hears its stream start or stop, so its driver never
+runs them.
+
+Start and stop the source's streams of the pad's virtual channel, as the
+source's frame descriptor names them. A source without a frame descriptor
+keeps the streams the routing gives from pad 1. A channel the source serves
+no stream on starts none, as before, and logs a warning.
+
+The receiver's count of its started streams stays the translation from pad
+1. It powers up, initialises and stops for the same captures as before: a
+start that finds no stream of pad 1 counted initialises the receiver,
+whichever channel asks.
+
+---
+ drivers/media/platform/simaai/dwc-mipi-csi2.c | 43 +++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 43 insertions(+)
+
+diff --git a/drivers/media/platform/simaai/dwc-mipi-csi2.c b/drivers/media/platform/simaai/dwc-mipi-csi2.c
+--- a/drivers/media/platform/simaai/dwc-mipi-csi2.c
++++ b/drivers/media/platform/simaai/dwc-mipi-csi2.c
+@@ -1726,6 +1726,45 @@
+ 	dwc_csi_device_pg_disable(csidev);
+ }
+ 
++/*
++ * The source's streams behind source pad @pad. IPI n feeds source pad
++ * DWC_CSI2RX_PAD_SOURCE + 2n and takes virtual channel n
++ * (dwc_csi_device_ipi_config()), so the pad carries the source's streams of
++ * that channel, as the source's frame descriptor names them. A source that
++ * names none keeps @routed, the streams the routing gives from the first
++ * source pad.
++ */
++static u64 dwc_csi_source_streams(struct dwc_csi_device *csidev, u32 pad,
++				  u64 routed)
++{
++	struct v4l2_mbus_frame_desc fd = { };
++	u32 vc = (pad - DWC_CSI2RX_PAD_SOURCE) / 2;
++	u64 streams = 0;
++	unsigned int i;
++	int ret;
++
++	ret = v4l2_subdev_call(csidev->source_sd, pad, get_frame_desc,
++			       csidev->remote_pad, &fd);
++	if (ret == -ENOIOCTLCMD)
++		return routed;
++	if (ret) {
++		dev_warn(csidev->dev,
++			 "pad %u: %s gives no frame descriptor (%d): the first pad's streams\n",
++			 pad, csidev->source_sd->name, ret);
++		return routed;
++	}
++
++	for (i = 0; i < fd.num_entries; i++)
++		if (fd.entry[i].bus.csi2.vc == vc)
++			streams |= BIT_ULL(fd.entry[i].stream);
++	if (!streams)
++		dev_warn(csidev->dev,
++			 "pad %u: %s serves no stream on virtual channel %u\n",
++			 pad, csidev->source_sd->name, vc);
++
++	return streams;
++}
++
+ static int dwc_csi_enable_streams(struct v4l2_subdev *sd,
+ 				  struct v4l2_subdev_state *state, u32 pad,
+ 				  u64 streams_mask)
+@@ -1764,6 +1803,8 @@
+ 	sink_streams = v4l2_subdev_state_xlate_streams(state, DWC_CSI2RX_PAD_SOURCE,
+ 						       DWC_CSI2RX_PAD_SINK,
+ 						       &streams_mask);
++	/* The source starts this pad's streams; the count stays the first pad's. */
++	sink_streams = dwc_csi_source_streams(csidev, pad, sink_streams);
+ 
+ 	dev_dbg(csidev->dev, "remote sd: %s pad: %u, sink_stream:0x%llx\n",
+ 		csidev->source_sd->name, csidev->remote_pad, sink_streams);
+@@ -1830,6 +1871,8 @@
+ 	sink_streams = v4l2_subdev_state_xlate_streams(state, DWC_CSI2RX_PAD_SOURCE,
+ 						       DWC_CSI2RX_PAD_SINK,
+ 						       &streams_mask);
++	/* The source stops this pad's streams; the count stays the first pad's. */
++	sink_streams = dwc_csi_source_streams(csidev, pad, sink_streams);
+ 	ret = v4l2_subdev_disable_streams(csidev->source_sd, csidev->remote_pad,
+ 					  sink_streams);
+ 	if (ret)

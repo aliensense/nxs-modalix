@@ -10,7 +10,8 @@ config VIDEO_NXS_CSI2
 	  device, the NXS Pod or an NXS Camera. The device runs the image
 	  sensor. The driver builds one control per parameter row the map
 	  serves, commits a frame's exposure, gain and frame period as one
-	  write, and knows no sensor.
+	  write, and knows no sensor. It runs its own commit windows on the
+	  device's doors and each one a program asks for on /dev/nxs-door.
 
 	  An NXS Hub's output takes a register-free routing node, which
 	  reports each link's virtual channel to the receiver and starts the

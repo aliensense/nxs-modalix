@@ -12,8 +12,9 @@
  * reads 0, and reads BUSY until the clock the host's sleeps advance has
  * passed the run. A RUN while the STREAM row reads 1 ends FAULT, other
  * than the trigger row alone, and a RUN leaves the STREAM row as it finds
- * it. It logs every transfer, so a test reads what the host did, and it
- * cuts a transfer where a test asks.
+ * it. It answers at its client's address and at the one below, its
+ * device's main door, both one map. It logs every transfer, so a test reads
+ * what the host did, and it cuts a transfer where a test asks.
  */
 
 #ifndef NXS_FAKE_DOOR_H
@@ -29,6 +30,8 @@
 struct fake_xfer {
 	bool read;
 	bool locked;
+	/* The address the transfer named. */
+	u16 addr;
 	u16 reg;
 	/* Data bytes written, or bytes read. */
 	u32 len;
@@ -68,6 +71,8 @@ struct fake_door {
 	bool no_run_ms;
 	/* The errno a refused set writes to ERROR, EINVAL when 0. */
 	u8 refuse_error;
+	/* COMMIT 1 is lost: the door keeps its marks and its counts stand still. */
+	bool drop_commit;
 
 	bool marked[FAKE_ROWS_MAX];
 	u8 state;
@@ -78,6 +83,8 @@ struct fake_door {
 	u64 busy_until_us;
 	u8 state_after;
 
+	/* No device answers at the address: every transfer NAKs. */
+	bool silent;
 	/* The next write to @cut_reg fails on the bus: before the door takes it, or after with @cut_taken. */
 	int cut_reg;
 	bool cut_taken;
@@ -86,6 +93,12 @@ struct fake_door {
 	/* The window read of this number, from 1, fails on the bus; 0 none. */
 	unsigned int cut_window_read;
 	unsigned int window_hits;
+
+	/*
+	 * Called after each transfer under the bus lock, as another client of
+	 * the adapter: its i2c_transfer() waits for the holder's release.
+	 */
+	void (*between)(struct fake_door *door);
 
 	u64 now_us;
 	struct fake_xfer log[FAKE_LOG_MAX];

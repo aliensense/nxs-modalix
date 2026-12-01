@@ -12,7 +12,9 @@
  * framework's registration, its standard controls, the format and the
  * stream, and calls the core under one lock of its own: the core takes none.
  * The constants are nxs-csi2-map.h, generated from the interface's one
- * source. The contract is the NXS Device Interface manual.
+ * source. The contract is the NXS Device Interface manual. The core also
+ * runs a commit window another committer asks for at a door it serves
+ * (nxs-door.h), on an NXS Pod's main door as on its camera door.
  */
 
 #ifndef NXS_CSI2_CORE_H
@@ -20,11 +22,14 @@
 
 #include <linux/bitmap.h>
 #include <linux/i2c.h>
+#include <linux/list.h>
+#include <linux/spinlock.h>
 #include <linux/types.h>
 
 #include <media/v4l2-ctrls.h>
 
 #include "nxs-csi2-map.h"
+#include "nxs-door.h"
 
 /* A commit that met the door INERT: nothing was written and the rows wait. */
 #define NXS_CSI2_INERT			1
@@ -55,7 +60,8 @@
  * control carries one id on every host; it sits past every driver base
  * v4l2-controls.h allocates. The base plus 3 to 5 are a passive node's
  * owner controls, nxs-csi2's: the line in effect in ns and the exposure's
- * minimum and maximum in us, which the node's owner paints.
+ * minimum and maximum in us, which the node's owner paints. The base plus 6
+ * is the gain row's value in effect in mdB, for an adapter that names it.
  */
 #define NXS_CSI2_CID_BASE		(V4L2_CID_USER_BASE + 0x2000)
 #define NXS_CSI2_CID_TRIGGER_MODE(base)	((base) + 0)
@@ -64,7 +70,18 @@
 #define NXS_CSI2_CID_OWNER_LINE_NS(base)		((base) + 3)
 #define NXS_CSI2_CID_OWNER_EXPOSURE_MIN_US(base)	((base) + 4)
 #define NXS_CSI2_CID_OWNER_EXPOSURE_MAX_US(base)	((base) + 5)
+#define NXS_CSI2_CID_GAIN_IN_EFFECT(base)		((base) + 6)
 #define NXS_CSI2_CID_ROW(base, index)	((base) + 0x10 + (index))
+
+/*
+ * The standard rows the core holds in effect for an adapter, each a bit of
+ * the core's in_effect: a row whose standard control the adapter's
+ * framework owns, which the driver never writes.
+ */
+enum nxs_csi2_effect {
+	NXS_CSI2_EFFECT_GAIN,
+	NXS_CSI2_EFFECTS,
+};
 
 /* Indices into a row's range in effect. */
 enum nxs_csi2_bound {
@@ -122,7 +139,8 @@ struct nxs_csi2_row {
 	 * The standard id the row is served as, 0 for a custom row. The core
 	 * creates no control for EXPOSURE_US, FRAME_RATE_MFPS, GAIN_MDB and
 	 * FLIPS, which the adapter maps to its framework's controls, nor for
-	 * STREAM and MODE, which the stream gate and the format commit.
+	 * STREAM and MODE, which the stream gate and the format commit. A row
+	 * the adapter names in in_effect also takes a control in effect.
 	 */
 	u16 std;
 	u8 type;
@@ -169,6 +187,28 @@ struct nxs_csi2_detached {
 	bool pair;
 };
 
+/* What an asked window reads of a door: the core's last read of its header. */
+struct nxs_csi2_door_layout {
+	/* The door was read: the fields below stand. */
+	bool read;
+	/* The last read took the header, whatever failed after it: the fields below stand. */
+	bool header;
+	u8 module_kind;
+	/* The address of the STAGED cell of row 0, the same on both doors of a device. */
+	u16 staged;
+	u16 capacity;
+};
+
+/* The door in the core's list of the doors an asked window may run at. */
+struct nxs_csi2_door {
+	struct list_head node;
+	/* In the list: under the list's semaphore. */
+	bool joined;
+	/* Guards the layout, which the core writes at each read of the door. */
+	spinlock_t lock;
+	struct nxs_csi2_door_layout layout;
+};
+
 /* The door as the core read it, and the commit state. */
 struct nxs_csi2_core {
 	struct i2c_client *client;
@@ -203,6 +243,23 @@ struct nxs_csi2_core {
 	struct nxs_csi2_row orphan;
 	/* The adapter's own control ops: such a control takes no row as NULL, the core's take the orphan. */
 	const struct v4l2_ctrl_ops *adapter_ops;
+	/*
+	 * The adapter's call after a window another committer ran at the door's
+	 * own address, at the epoch the core read the door at, ended READY: the
+	 * rows moved behind the controls, and the adapter reads them again under
+	 * its handler's lock. NULL for none.
+	 */
+	void (*rows_moved)(struct nxs_csi2_core *core);
+	/*
+	 * The rows the adapter names, BIT() of each nxs_csi2_effect, before it
+	 * asks for the controls: the core offers each row it serves one
+	 * read-only control that holds the row's value in effect. The refresh
+	 * sets it to the row's LIVE, and nxs_csi2_core_set_in_effect() to the
+	 * value of the adapter's own commit. 0 for none.
+	 */
+	u32 in_effect;
+	/* Those controls, NULL for a row with none. */
+	struct v4l2_ctrl *effect[NXS_CSI2_EFFECTS];
 	/* The controls a re-read took off their rows, each back on a row of its id and shape once a read succeeds. */
 	struct nxs_csi2_detached *detached;
 	unsigned int detached_count;
@@ -215,12 +272,26 @@ struct nxs_csi2_core {
 	/*
 	 * A capture session is open on the link: the core commits. Otherwise a
 	 * control set waits in the held rows until the next session's start, so
-	 * the tool's bring-up of the port meets no commit of the driver's.
+	 * the framework's defaults and a set before a session reach no camera
+	 * that nobody streams.
 	 */
 	bool session;
 	/* LIVE or a range written into the core's controls: no commit. */
 	bool syncing;
 	u32 cid_base;
+	/*
+	 * The adapter's read of its door for a request that names it while it
+	 * reads unread: a device that answered after the probe, or a reread in
+	 * flight, which the call waits out. 0 once the door reads, else the
+	 * read's errno. NULL for none. The lock order is the doors' list
+	 * semaphore, then the handler's lock, then the I2C adapter's: the
+	 * request holds the semaphore shared across the call, the call takes
+	 * the handler's lock, and the read takes the adapter for each transfer.
+	 * No path takes the handler's lock or the adapter and then the
+	 * semaphore: a door joins and leaves outside both.
+	 */
+	int (*read_door)(struct nxs_csi2_core *core);
+	struct nxs_csi2_door door;
 };
 
 /* Row @index joins @rows. */
@@ -361,7 +432,19 @@ void nxs_csi2_core_stage(struct nxs_csi2_core *core, unsigned int index, u32 val
 int nxs_csi2_core_commit(struct nxs_csi2_core *core, const struct nxs_csi2_rows *rows,
 			 const char *what);
 int nxs_csi2_core_commit_held(struct nxs_csi2_core *core);
+/*
+ * Row @index's control in effect at @value, under the handler's lock: the
+ * value an adapter's own commit of the row answered 0 for.
+ */
+void nxs_csi2_core_set_in_effect(struct nxs_csi2_core *core, unsigned int index, u32 value);
 int nxs_csi2_core_run_mode(struct nxs_csi2_core *core, const struct nxs_csi2_mode *mode);
+
+void nxs_csi2_core_join(struct nxs_csi2_core *core);
+void nxs_csi2_core_leave(struct nxs_csi2_core *core);
+/* The door published unread, for an adapter that drops its read after the core's. */
+void nxs_csi2_core_unread(struct nxs_csi2_core *core);
+int nxs_csi2_core_door_commit(const struct nxs_door_commit *request,
+			      const struct nxs_door_row *rows, struct nxs_door_commit *answer);
 int nxs_csi2_core_gate(struct nxs_csi2_core *core, bool on);
 int nxs_csi2_core_park(struct nxs_csi2_core *core);
 

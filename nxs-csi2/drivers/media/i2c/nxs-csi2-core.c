@@ -35,10 +35,17 @@
  * COMMIT 2, which discards the marked set.
  * Every transfer is one try: the device answers outside its bound, so a
  * NAK is a silent address or a fault. The core commits only while the
- * adapter has a capture session open on the link (nxs_csi2_core_session):
- * the host's tool brings the port up and joins its links while no session
- * is open, and a control set meanwhile, tegracam's defaults at probe among
- * them, waits in the held rows for the session's start.
+ * adapter has a capture session open on the link (nxs_csi2_core_session). A
+ * control set meanwhile, tegracam's defaults at probe among them, waits in
+ * the held rows for the session's start, so a camera that nobody streams
+ * takes no commit.
+ *
+ * Another committer, a program of user space, asks for a window at a door
+ * the core serves with NXS_DOOR_COMMIT on /dev/nxs-door (nxs-door.h): the
+ * core runs it with the same routine, at the door's address or at an NXS
+ * Pod's main door one below, under the same bus lock. So no transfer lands
+ * inside a window the core runs, its own or an asked one. The node takes
+ * the access of the camera buses' I2C nodes.
  */
 
 #include <linux/bitmap.h>
@@ -46,14 +53,21 @@
 #include <linux/build_bug.h>
 #include <linux/delay.h>
 #include <linux/errno.h>
+#include <linux/fs.h>
 #include <linux/i2c.h>
+#include <linux/ktime.h>
+#include <linux/list.h>
 #include <linux/lockdep.h>
 #include <linux/media-bus-format.h>
+#include <linux/miscdevice.h>
 #include <linux/mm.h>
 #include <linux/module.h>
+#include <linux/rwsem.h>
 #include <linux/slab.h>
+#include <linux/spinlock.h>
 #include <linux/string.h>
 #include <linux/stringify.h>
+#include <linux/uaccess.h>
 
 #include <media/v4l2-ctrls.h>
 
@@ -61,8 +75,9 @@
 
 /*
  * The interface layout the core reads, MAJOR.MINOR: it takes a door of this
- * MAJOR and a MINOR at or below this one. The module version names it with
- * the release the core was built from.
+ * MAJOR at any MINOR and PATCH and ignores the cells, ids and record types it
+ * does not know. The module version names it with the release the core was
+ * built from.
  */
 #define NXS_CORE_LAYOUT_MAJOR	1
 #define NXS_CORE_LAYOUT_MINOR	3
@@ -145,19 +160,19 @@ bool nxs_csi2_core_unanswered(int err)
 EXPORT_SYMBOL_GPL(nxs_csi2_core_unanswered);
 
 /*
- * One transfer, one try: the 2-byte register pointer and the bytes written,
- * or the pointer and a read under a repeated start. @locked is a transfer
- * under the caller's bus lock, a commit's window; otherwise the adapter
- * locks. The device answers outside its bound, so a NAK is a silent address
- * or a fault.
+ * One transfer at @addr on the client's adapter, one try: the 2-byte
+ * register pointer and the bytes written, or the pointer and a read under a
+ * repeated start. @locked is a transfer under the caller's bus lock, a
+ * commit's window; otherwise the adapter locks. The device answers outside
+ * its bound, so a NAK is a silent address or a fault.
  */
-static int nxs_core_xfer(struct i2c_client *client, bool locked, u16 reg, const u8 *wbuf,
-			 size_t wlen, u8 *rbuf, size_t rlen)
+static int nxs_core_xfer(struct i2c_client *client, u16 addr, bool locked, u16 reg,
+			 const u8 *wbuf, size_t wlen, u8 *rbuf, size_t rlen)
 {
 	u8 out[2 + NXS_CORE_WRITE_MAX];
 	struct i2c_msg msgs[2] = {
-		{ .addr = client->addr, .flags = 0, .len = 2 + wlen, .buf = out },
-		{ .addr = client->addr, .flags = I2C_M_RD, .len = rlen, .buf = rbuf },
+		{ .addr = addr, .flags = 0, .len = 2 + wlen, .buf = out },
+		{ .addr = addr, .flags = I2C_M_RD, .len = rlen, .buf = rbuf },
 	};
 	int n = rlen ? 2 : 1;
 	int err;
@@ -177,7 +192,7 @@ static int nxs_core_xfer(struct i2c_client *client, bool locked, u16 reg, const 
 
 static int nxs_core_read(struct nxs_csi2_core *core, u16 reg, u8 *buf, size_t len)
 {
-	return nxs_core_xfer(core->client, false, reg, NULL, 0, buf, len);
+	return nxs_core_xfer(core->client, core->client->addr, false, reg, NULL, 0, buf, len);
 }
 
 /* The longest read the adapter takes after its write of the pointer. */
@@ -209,7 +224,8 @@ static int nxs_core_read_span(struct nxs_csi2_core *core, bool locked, u16 reg, 
 	while (done < len) {
 		size_t n = min(len - done, max);
 
-		err = nxs_core_xfer(core->client, locked, reg + done, NULL, 0, buf + done, n);
+		err = nxs_core_xfer(core->client, core->client->addr, locked, reg + done, NULL, 0,
+				    buf + done, n);
 		if (err)
 			return err;
 		done += n;
@@ -251,70 +267,167 @@ static const char *nxs_core_module_kind_name(u8 kind)
 
 /* ---- the windows ----------------------------------------------------- */
 
+/* The staging step left no row to commit: the window writes no COMMIT. */
+#define NXS_CORE_UNSTAGED	2
+
 /*
- * A commit's first read: STATE and DESCRIPTOR_EPOCH in one header read
- * under the host bus lock, into @idle from STATE on. A COMMIT written while
- * BUSY or INERT is ignored, and an epoch that moved since the description
- * was read renumbers the rows. The lock is kept once the door reads READY
- * or FAULT under the epoch the rows were read at, so no host transfer lands
- * between the check and the commit. A door under a run in flight returns
- * -EBUSY, one that reads INERT NXS_CSI2_INERT and one whose description
- * moved -ESTALE, each with the lock released. The wire is idle when the
- * core reads, so a STATE outside the four is the device's fault, never a
- * torn read.
+ * One commit window at one door's address (§8 of the manual): the transfers
+ * from the first STATE read to the verdict read, and the silence between,
+ * under the host bus lock from the first to the last. The caller gives the
+ * door, the epoch its rows were read at, a staging step, the least silence
+ * after COMMIT and a judge of the verdict. The window gives back the first
+ * read and the verdict.
  */
-static int nxs_core_idle(struct nxs_csi2_core *core, u8 *idle)
+struct nxs_core_window {
+	struct i2c_client *client;
+	/* The door's address: the client's own, or another door of its device. */
+	u16 addr;
+	u8 epoch;
+	/* The least the bus stays silent after COMMIT, whatever RUN_MS reads. */
+	u16 floor_ms;
+	const char *what;
+	/*
+	 * Stages the rows under the held bus after the first read: 0 once
+	 * staged, NXS_CORE_UNSTAGED for nothing to commit, or the bus error.
+	 * It sets marked before its first staging write.
+	 */
+	int (*stage)(struct nxs_core_window *win);
+	/* The window's end from the verdict read's result, under the held bus. */
+	int (*judge)(struct nxs_core_window *win, int err);
+	/* The first read passed: the door reads READY or FAULT under the epoch. */
+	bool opened;
+	/* A staging write went out: a failure discards the marked set. */
+	bool marked;
+	/* RUN_MS read 0 for a marked set. */
+	bool unpainted;
+	/* The COMMIT write's bus error, 0 when it went out whole. */
+	int cut;
+	/* The verdict was read. */
+	bool settled;
+	u16 run_ms;
+	/* From the COMMIT write to the verdict read. */
+	u32 held_ms;
+	u8 idle[NXS_CORE_IDLE_LEN];
+	u8 verdict[NXS_CORE_VERDICT_LEN];
+};
+
+/*
+ * A commit's first read: STATE and DESCRIPTOR_EPOCH in one header read, into
+ * the window's idle from STATE on. A COMMIT written while BUSY or INERT is
+ * ignored, and an epoch that moved since the rows were read renumbers them.
+ * A door under a run in flight returns -EBUSY, one that reads INERT
+ * NXS_CSI2_INERT and one whose description moved -ESTALE. The wire is idle
+ * when the core reads, so a STATE outside the four is the device's fault,
+ * never a torn read.
+ */
+static int nxs_core_window_open(struct nxs_core_window *win)
 {
-	struct i2c_client *client = core->client;
+	u8 *idle = win->idle;
 	int err;
 
-	i2c_lock_bus(client->adapter, I2C_LOCK_SEGMENT);
-	err = nxs_core_xfer(client, true, NXS_MAP_REG_STATE, NULL, 0, idle, NXS_CORE_IDLE_LEN);
+	err = nxs_core_xfer(win->client, win->addr, true, NXS_MAP_REG_STATE, NULL, 0, idle,
+			    NXS_CORE_IDLE_LEN);
 	if (err)
-		goto unlock;
+		return err;
 	if (idle[0] > NXS_MAP_STATE_FAULT)
-		err = -EBADMSG;
-	else if (idle[0] == NXS_MAP_STATE_BUSY)
-		err = -EBUSY;
-	else if (idle[0] == NXS_MAP_STATE_INERT)
-		err = NXS_CSI2_INERT;
-	else if (idle[NXS_CORE_AT(NXS_MAP_REG_DESCRIPTOR_EPOCH)] != core->epoch)
-		err = -ESTALE;
-	if (!err)
-		return 0;
-unlock:
-	i2c_unlock_bus(client->adapter, I2C_LOCK_SEGMENT);
+		return -EBADMSG;
+	if (idle[0] == NXS_MAP_STATE_BUSY)
+		return -EBUSY;
+	if (idle[0] == NXS_MAP_STATE_INERT)
+		return NXS_CSI2_INERT;
+	if (idle[NXS_CORE_AT(NXS_MAP_REG_DESCRIPTOR_EPOCH)] != win->epoch)
+		return -ESTALE;
+	win->opened = true;
 
-	return err;
+	return 0;
 }
 
-/* COMMIT 2 under the held bus: the marked set is cleared and nothing else changes. */
-static void nxs_core_discard(struct nxs_csi2_core *core, const char *what)
+/* COMMIT 2 at @addr under the held bus: the marked set is cleared and nothing else changes. */
+static void nxs_core_discard(struct i2c_client *client, u16 addr, const char *what)
 {
 	const u8 discard = NXS_COMMIT_DISCARD;
 	int err;
 
-	err = nxs_core_xfer(core->client, true, NXS_MAP_REG_COMMIT, &discard, 1, NULL, 0);
+	err = nxs_core_xfer(client, addr, true, NXS_MAP_REG_COMMIT, &discard, 1, NULL, 0);
 	if (err)
-		dev_warn_ratelimited(&core->client->dev, "%s: discarding the staged rows: bus error %d\n",
+		dev_warn_ratelimited(&client->dev, "%s: discarding the staged rows: bus error %d\n",
 				     what, err);
 }
 
 /*
- * The window after a COMMIT, the bus held: the host sends nothing for the
- * RUN_MS the door painted for the marked set, then reads STATE once, with
- * ERROR and the counts in the same read. The painted time carries the
- * device's own lateness, so BUSY then stands.
+ * The window after a COMMIT, the bus held: the host sends nothing for
+ * @wait_ms, then reads STATE once at @addr, with ERROR and the counts in the
+ * same read. The painted time carries the device's own lateness, so BUSY
+ * then stands.
  */
-static int nxs_core_settle(struct i2c_client *client, u16 wait_ms, u8 *verdict)
+static int nxs_core_settle(struct i2c_client *client, u16 addr, u16 wait_ms, u8 *verdict)
 {
 	if (wait_ms >= 20)
 		msleep(wait_ms);
 	else if (wait_ms)
 		usleep_range(wait_ms * 1000, wait_ms * 1000 + 200);
 
-	return nxs_core_xfer(client, true, NXS_MAP_REG_STATE, NULL, 0, verdict,
+	return nxs_core_xfer(client, addr, true, NXS_MAP_REG_STATE, NULL, 0, verdict,
 			     NXS_CORE_VERDICT_LEN);
+}
+
+/*
+ * RUN_MS read, COMMIT 1 written alone, the silence of RUN_MS and never less
+ * than the window's floor, then the verdict read. A RUN_MS read the bus cut,
+ * or a RUN_MS of 0 for a marked set, ends with COMMIT 2 and no COMMIT 1. The
+ * judge reads the verdict.
+ */
+static int nxs_core_window_commit(struct nxs_core_window *win)
+{
+	u8 ms[NXS_MAP_REG_RUN_MS_LEN] = { 0, 0 };
+	const u8 apply = NXS_COMMIT_APPLY;
+	ktime_t start;
+	int err;
+
+	err = nxs_core_xfer(win->client, win->addr, true, NXS_MAP_REG_RUN_MS, NULL, 0, ms,
+			    sizeof(ms));
+	/* A device paints RUN_MS above 0 for any set of rows it serves. */
+	win->unpainted = !err && win->marked && !nxs_le16(ms);
+	if (err || win->unpainted) {
+		if (win->marked)
+			nxs_core_discard(win->client, win->addr, win->what);
+		return err ? err : -EPROTO;
+	}
+	win->run_ms = nxs_le16(ms);
+	start = ktime_get();
+	win->cut = nxs_core_xfer(win->client, win->addr, true, NXS_MAP_REG_COMMIT, &apply, 1,
+				 NULL, 0);
+	err = nxs_core_settle(win->client, win->addr, max(win->run_ms, win->floor_ms),
+			      win->verdict);
+	win->held_ms = ktime_ms_delta(ktime_get(), start);
+	win->settled = !err;
+
+	return win->judge(win, err);
+}
+
+/*
+ * One commit window: the bus held from the first read to the verdict read,
+ * so no host transfer lands between the check and the commit, nor in the
+ * silence the door masters its bus through. A staging write the bus cut
+ * ends with COMMIT 2. Returns the first read's refusal, NXS_CORE_UNSTAGED,
+ * a bus error or the judge's end.
+ */
+static int nxs_core_window(struct nxs_core_window *win)
+{
+	struct i2c_adapter *adap = win->client->adapter;
+	int err;
+
+	i2c_lock_bus(adap, I2C_LOCK_SEGMENT);
+	err = nxs_core_window_open(win);
+	if (!err)
+		err = win->stage(win);
+	if (!err)
+		err = nxs_core_window_commit(win);
+	else if (err < 0 && win->marked)
+		nxs_core_discard(win->client, win->addr, win->what);
+	i2c_unlock_bus(adap, I2C_LOCK_SEGMENT);
+
+	return err;
 }
 
 /*
@@ -395,8 +508,8 @@ static int nxs_core_stage_rows(struct nxs_csi2_core *core, const struct nxs_csi2
 
 		for (i = 0; i < n; i++)
 			nxs_put_le32(buf + 4 * i, core->rows[first + i].staged);
-		err = nxs_core_xfer(core->client, true, nxs_core_cell(core, NXS_CORE_STAGED, first),
-				    buf, 4 * n, NULL, 0);
+		err = nxs_core_xfer(core->client, core->client->addr, true,
+				    nxs_core_cell(core, NXS_CORE_STAGED, first), buf, 4 * n, NULL, 0);
 		if (err)
 			return err;
 		first = find_next_bit(rows->bits, core->param_count, first + n);
@@ -444,78 +557,55 @@ static int nxs_core_take_steps(struct nxs_csi2_core *core, const struct nxs_csi2
 	return 0;
 }
 
+/* The driver's own commit: rows of one kind at the client's address. */
+struct nxs_core_own {
+	struct nxs_core_window win;
+	struct nxs_csi2_core *core;
+	const struct nxs_csi2_rows *rows;
+};
+
 /*
- * One commit of @rows, rows of one kind which the device judges: the
- * header read of STATE and the epoch, the rows' STEP cells, the STAGED
- * cells of the rows that take a value, RUN_MS read, COMMIT 1 written
- * alone, and STATE read once after the painted time. A staging write or a
- * RUN_MS read the bus cut ends with COMMIT 2, and so does a RUN_MS of 0. A
- * COMMIT write the bus cut leaves the core unsure whether the device took
- * it: it waits RUN_MS, reads STATE once, and the counts tell. The host bus
- * stays held from the first read to the last. Returns 0 with nothing
- * written when no row of the set takes a value now, NXS_CSI2_INERT when
- * the door has not configured its sensor and nothing was written, -ESTALE
- * when its description moved since the core read it, -EPROTO for a RUN_MS
- * of 0, and -EBUSY under a run in flight or BUSY past the painted time.
+ * The own commit's staging step: the rows' STEP cells, then the STAGED
+ * cells of those that take a value now. NXS_CORE_UNSTAGED when none does.
  */
-static int nxs_core_commit_one(struct nxs_csi2_core *core, const struct nxs_csi2_rows *rows,
-			       const char *what)
+static int nxs_core_stage_own(struct nxs_core_window *win)
 {
-	struct i2c_client *client = core->client;
-	struct device *dev = &client->dev;
+	struct nxs_core_own *own = container_of(win, struct nxs_core_own, win);
+	struct nxs_csi2_core *core = own->core;
 	struct nxs_csi2_rows set;
-	u8 idle[NXS_CORE_IDLE_LEN];
-	u8 verdict[NXS_CORE_VERDICT_LEN];
-	u8 ms[NXS_MAP_REG_RUN_MS_LEN] = { 0, 0 };
-	const u8 apply = NXS_COMMIT_APPLY;
-	bool cut;
 	int err;
 
-	if (find_first_bit(rows->bits, core->param_count) >= core->param_count)
-		return 0;
-	err = nxs_core_idle(core, idle);
-	if (err == -ESTALE)
-		dev_info_ratelimited(dev, "%s: the description moved since it was read: reading it again at the next session\n",
-				     what);
+	err = nxs_core_take_steps(core, own->rows, &set);
 	if (err)
 		return err;
-	err = nxs_core_take_steps(core, rows, &set);
-	if (err)
-		goto unlock;
-	if (find_first_bit(set.bits, core->param_count) >= core->param_count) {
-		i2c_unlock_bus(client->adapter, I2C_LOCK_SEGMENT);
-		return 0;
-	}
-	err = nxs_core_stage_rows(core, &set);
-	if (!err)
-		err = nxs_core_xfer(client, true, NXS_MAP_REG_RUN_MS, NULL, 0, ms, sizeof(ms));
-	if (!err && !nxs_le16(ms)) {
-		/* A device paints RUN_MS above 0 for any set of rows it serves. */
-		nxs_core_discard(core, what);
-		i2c_unlock_bus(client->adapter, I2C_LOCK_SEGMENT);
-		dev_warn_ratelimited(dev, "%s: the door painted no RUN_MS for the staged rows: discarded\n",
-				     what);
-		return -EPROTO;
-	}
-	if (err) {
-		nxs_core_discard(core, what);
-		goto unlock;
-	}
-	cut = nxs_core_xfer(client, true, NXS_MAP_REG_COMMIT, &apply, 1, NULL, 0) != 0;
-	err = nxs_core_settle(client, nxs_le16(ms), verdict);
-	if (!err && cut &&
-	    verdict[NXS_CORE_AT(NXS_MAP_REG_APPLY_COUNT)] == idle[NXS_CORE_AT(NXS_MAP_REG_APPLY_COUNT)] &&
-	    verdict[NXS_CORE_AT(NXS_MAP_REG_FAULT_COUNT)] == idle[NXS_CORE_AT(NXS_MAP_REG_FAULT_COUNT)]) {
-		/* The counts stood still: the device never took the COMMIT. */
-		nxs_core_discard(core, what);
-		err = -EIO;
-	}
-unlock:
-	i2c_unlock_bus(client->adapter, I2C_LOCK_SEGMENT);
-	if (err) {
-		dev_warn_ratelimited(dev, "%s: bus error %d\n", what, err);
+	if (find_first_bit(set.bits, core->param_count) >= core->param_count)
+		return NXS_CORE_UNSTAGED;
+	win->marked = true;
+
+	return nxs_core_stage_rows(core, &set);
+}
+
+/*
+ * A COMMIT write the bus cut leaves the core unsure whether the device took
+ * it: the counts tell, and counts that stood still end with COMMIT 2.
+ */
+static int nxs_core_judge_own(struct nxs_core_window *win, int err)
+{
+	const unsigned int apply = NXS_CORE_AT(NXS_MAP_REG_APPLY_COUNT);
+	const unsigned int fault = NXS_CORE_AT(NXS_MAP_REG_FAULT_COUNT);
+
+	if (err || !win->cut || win->verdict[apply] != win->idle[apply] ||
+	    win->verdict[fault] != win->idle[fault])
 		return err;
-	}
+	/* The counts stood still: the device never took the COMMIT. */
+	nxs_core_discard(win->client, win->addr, win->what);
+
+	return -EIO;
+}
+
+/* The device's verdict on the driver's own commit: its STATE and ERROR. */
+static int nxs_core_verdict(struct device *dev, const char *what, const u8 *verdict)
+{
 	switch (verdict[0]) {
 	case NXS_MAP_STATE_READY:
 		return 0;
@@ -532,6 +622,447 @@ unlock:
 		return -EBADMSG;
 	}
 }
+
+/*
+ * One commit of @rows, rows of one kind which the device judges, in one
+ * window at the client's address: the header read of STATE and the epoch,
+ * the rows' STEP cells, the STAGED cells of the rows that take a value,
+ * RUN_MS read, COMMIT 1 written alone, and STATE read once after the
+ * painted time. A staging write or a RUN_MS read the bus cut ends with
+ * COMMIT 2, and so does a RUN_MS of 0. A COMMIT write the bus cut leaves the
+ * core unsure whether the device took it: it waits RUN_MS, reads STATE once,
+ * and the counts tell. Returns 0 with nothing written when no row of the
+ * set takes a value now, NXS_CSI2_INERT when the door has not configured its
+ * sensor and nothing was written, -ESTALE when its description moved since
+ * the core read it, -EPROTO for a RUN_MS of 0, and -EBUSY under a run in
+ * flight or BUSY past the painted time.
+ */
+static int nxs_core_commit_one(struct nxs_csi2_core *core, const struct nxs_csi2_rows *rows,
+			       const char *what)
+{
+	struct device *dev = &core->client->dev;
+	struct nxs_core_own own = {
+		.win = {
+			.client = core->client,
+			.addr = core->client->addr,
+			.epoch = core->epoch,
+			.what = what,
+			.stage = nxs_core_stage_own,
+			.judge = nxs_core_judge_own,
+		},
+		.core = core,
+		.rows = rows,
+	};
+	int err;
+
+	if (find_first_bit(rows->bits, core->param_count) >= core->param_count)
+		return 0;
+	err = nxs_core_window(&own.win);
+	if (!own.win.opened) {
+		if (err == -ESTALE)
+			dev_info_ratelimited(dev, "%s: the description moved since it was read: reading it again at the next session\n",
+					     what);
+		return err;
+	}
+	if (err == NXS_CORE_UNSTAGED)
+		return 0;
+	if (own.win.unpainted) {
+		dev_warn_ratelimited(dev, "%s: the door painted no RUN_MS for the staged rows: discarded\n",
+				     what);
+		return -EPROTO;
+	}
+	if (err) {
+		dev_warn_ratelimited(dev, "%s: bus error %d\n", what, err);
+		return err;
+	}
+
+	return nxs_core_verdict(dev, what, own.win.verdict);
+}
+
+/* ---- a window another committer asks for ----------------------------- */
+
+/* The fields fill these sizes, so no compiler pads a request on any architecture. */
+static_assert(sizeof(struct nxs_door_row) == 8, "a request's row is 8 bytes");
+static_assert(sizeof(struct nxs_door_commit) == 32, "a request is 32 bytes");
+
+/* The doors an asked window may run at: a door joins and leaves with the semaphore written. */
+static LIST_HEAD(nxs_core_doors);
+static DECLARE_RWSEM(nxs_core_doors_sem);
+
+/*
+ * The door's layout for the asked windows, at each read of the door:
+ * @header once the read took the header, @read once the door stands.
+ */
+static void nxs_core_publish(struct nxs_csi2_core *core, bool header, bool read)
+{
+	struct nxs_csi2_door_layout *layout = &core->door.layout;
+
+	spin_lock(&core->door.lock);
+	layout->header = header;
+	layout->read = read;
+	layout->module_kind = core->module_kind;
+	layout->staged = nxs_core_cell(core, NXS_CORE_STAGED, 0);
+	layout->capacity = core->capacity;
+	spin_unlock(&core->door.lock);
+}
+
+/*
+ * The door joins the doors an asked window may run at. The adapter calls
+ * it once the door serves its controls, never under the handler's lock: a
+ * request holds the list's semaphore while it calls the adapter back.
+ */
+void nxs_csi2_core_join(struct nxs_csi2_core *core)
+{
+	down_write(&nxs_core_doors_sem);
+	if (!core->door.joined)
+		list_add_tail(&core->door.node, &nxs_core_doors);
+	core->door.joined = true;
+	up_write(&nxs_core_doors_sem);
+}
+EXPORT_SYMBOL_GPL(nxs_csi2_core_join);
+
+/* The door leaves the list once no asked window runs at it. A door out of the list stays out. */
+void nxs_csi2_core_leave(struct nxs_csi2_core *core)
+{
+	down_write(&nxs_core_doors_sem);
+	if (core->door.joined)
+		list_del(&core->door.node);
+	core->door.joined = false;
+	up_write(&nxs_core_doors_sem);
+}
+EXPORT_SYMBOL_GPL(nxs_csi2_core_leave);
+
+/*
+ * The door published unread where the adapter drops its read after the
+ * core's: no rows and no modes, and the next request that names the door
+ * asks for the read again. The header the read took stands.
+ */
+void nxs_csi2_core_unread(struct nxs_csi2_core *core)
+{
+	core->read = false;
+	core->param_count = 0;
+	core->mode_count = 0;
+	spin_lock(&core->door.lock);
+	core->door.layout.read = false;
+	spin_unlock(&core->door.lock);
+}
+EXPORT_SYMBOL_GPL(nxs_csi2_core_unread);
+
+/*
+ * The door a request names on adapter @bus: the client at @addr, or the
+ * client at @addr + 1 where its device is an NXS Pod, whose main door sits
+ * one address below its camera door. Its layout into @layout, NULL for
+ * none. A listed door at either address whose layout is not read goes into
+ * @unread, the first such, NULL for none. The caller holds the list's
+ * semaphore.
+ */
+static struct nxs_csi2_core *nxs_core_find_door(u16 bus, u16 addr,
+						struct nxs_csi2_door_layout *layout,
+						struct nxs_csi2_core **unread)
+{
+	struct nxs_csi2_core *core;
+
+	*unread = NULL;
+	list_for_each_entry(core, &nxs_core_doors, door.node) {
+		u16 own = core->client->addr;
+
+		if (i2c_adapter_id(core->client->adapter) != bus || (addr != own && addr + 1 != own))
+			continue;
+		spin_lock(&core->door.lock);
+		*layout = core->door.layout;
+		spin_unlock(&core->door.lock);
+		if (!layout->read) {
+			if (!*unread)
+				*unread = core;
+			continue;
+		}
+		if (addr == own || layout->module_kind == NXS_MODULE_KIND_POD)
+			return core;
+	}
+
+	return NULL;
+}
+
+/*
+ * The layout of @core's last read into @layout: true where that read took
+ * the header of an NXS Pod. The caller holds the list's semaphore.
+ */
+static bool nxs_core_pod_header(struct nxs_csi2_core *core, struct nxs_csi2_door_layout *layout)
+{
+	spin_lock(&core->door.lock);
+	*layout = core->door.layout;
+	spin_unlock(&core->door.lock);
+
+	return layout->header && layout->module_kind == NXS_MODULE_KIND_POD;
+}
+
+/*
+ * The listed door a request names, into @door with its layout. A door that
+ * reads unread is the adapter's to read first, so a door the driver is
+ * bound at answers for its address whether it was read or not. A read that
+ * fails after it took the header of an NXS Pod still serves the pod's main
+ * door, one below, with the header's STAGED cell and capacity: the main
+ * door serves the pod's own rows while its camera door does not read.
+ * Returns 0, -ENODEV where no listed door serves @bus and @addr, or the
+ * errno of the read, -EPROTONOSUPPORT where the read answers -ENODEV: a
+ * device the driver does not serve is not a bus and an address no driver
+ * serves. The caller holds the list's semaphore, the first lock of the
+ * order read_door names.
+ */
+static int nxs_core_door(u16 bus, u16 addr, struct nxs_csi2_core **door,
+			 struct nxs_csi2_door_layout *layout)
+{
+	struct nxs_csi2_core *unread;
+	int err;
+
+	*door = nxs_core_find_door(bus, addr, layout, &unread);
+	if (*door)
+		return 0;
+	if (!unread || !unread->read_door)
+		return -ENODEV;
+	err = unread->read_door(unread);
+	if (!err) {
+		*door = nxs_core_find_door(bus, addr, layout, &unread);
+
+		return *door ? 0 : -ENODEV;
+	}
+	if (addr + 1 == unread->client->addr && nxs_core_pod_header(unread, layout)) {
+		*door = unread;
+
+		return 0;
+	}
+
+	return err == -ENODEV ? -EPROTONOSUPPORT : err;
+}
+
+/*
+ * A request's form: at most NXS_DOOR_ROWS_MAX rows, read before any row,
+ * ascending by index with none twice, and every reserved byte 0.
+ */
+static int nxs_core_check_request(const struct nxs_door_commit *request,
+				  const struct nxs_door_row *rows)
+{
+	unsigned int i;
+
+	if (request->count > NXS_DOOR_ROWS_MAX || request->reserved1 ||
+	    memchr_inv(request->reserved, 0, sizeof(request->reserved)))
+		return -EINVAL;
+	for (i = 0; i < request->count; i++)
+		if (rows[i].reserved || (i && rows[i].index <= rows[i - 1].index))
+			return -EINVAL;
+
+	return 0;
+}
+
+/* An asked commit: the asker's rows at the asked address, judged by the asker. */
+struct nxs_core_asked {
+	struct nxs_core_window win;
+	const struct nxs_door_row *rows;
+	unsigned int count;
+	u16 staged;
+};
+
+/* The asked window's staging step: the request's rows, adjacent rows in one write. */
+static int nxs_core_stage_asked(struct nxs_core_window *win)
+{
+	struct nxs_core_asked *asked = container_of(win, struct nxs_core_asked, win);
+	u8 buf[NXS_CORE_WRITE_MAX];
+	unsigned int first;
+	unsigned int i;
+	unsigned int n;
+	int err;
+
+	for (first = 0; first < asked->count; first += n) {
+		const struct nxs_door_row *row = &asked->rows[first];
+
+		n = 1;
+		while (first + n < asked->count && row[n].index == row->index + n)
+			n++;
+		for (i = 0; i < n; i++)
+			nxs_put_le32(buf + 4 * i, row[i].value);
+		win->marked = true;
+		err = nxs_core_xfer(win->client, win->addr, true, asked->staged + 4 * row->index, buf,
+				    4 * n, NULL, 0);
+		if (err)
+			return err;
+	}
+
+	return 0;
+}
+
+/*
+ * An asked window's end, as the asker's own window judges it. The count of
+ * the verdict's state moves for a commit the door took: APPLY_COUNT for
+ * READY, FAULT_COUNT for FAULT. A verdict the bus cut, a STATE outside the
+ * four, BUSY after the silence, a cut COMMIT whose count stood still and a
+ * marked set whose count stood still each end with COMMIT 2.
+ */
+static int nxs_core_judge_asked(struct nxs_core_window *win, int err)
+{
+	const u8 state = win->verdict[0];
+	const unsigned int count = state == NXS_MAP_STATE_READY ?
+				   NXS_CORE_AT(NXS_MAP_REG_APPLY_COUNT) :
+				   NXS_CORE_AT(NXS_MAP_REG_FAULT_COUNT);
+	const bool still = win->verdict[count] == win->idle[count];
+
+	if (err)
+		err = win->cut ? win->cut : err;
+	else if (state > NXS_MAP_STATE_FAULT)
+		err = -EBADMSG;
+	else if (state == NXS_MAP_STATE_BUSY)
+		err = -EBUSY;
+	else if (still && win->cut)
+		err = win->cut;
+	else if (still && win->marked)
+		err = -EPROTO;
+	if (err)
+		nxs_core_discard(win->client, win->addr, win->what);
+
+	return err;
+}
+
+/*
+ * The asked window at @core's device, its end into @answer: -EINVAL, with
+ * no transfer, for a staged address not the door's or a row past its rows.
+ */
+static int nxs_core_ask(struct nxs_csi2_core *core, const struct nxs_csi2_door_layout *layout,
+			const struct nxs_door_commit *request, const struct nxs_door_row *rows,
+			struct nxs_door_commit *answer)
+{
+	struct nxs_core_asked asked = {
+		.win = {
+			.client = core->client,
+			.addr = request->addr,
+			.epoch = request->epoch,
+			.floor_ms = request->floor_ms,
+			.what = "asked commit",
+			.stage = nxs_core_stage_asked,
+			.judge = nxs_core_judge_asked,
+		},
+		.rows = rows,
+		.count = request->count,
+		.staged = request->staged,
+	};
+	const u8 *verdict = asked.win.verdict;
+	int err;
+
+	if (request->staged != layout->staged ||
+	    (request->count && rows[request->count - 1].index >= layout->capacity))
+		return -EINVAL;
+	err = nxs_core_window(&asked.win);
+	answer->run_ms = asked.win.run_ms;
+	answer->held_ms = asked.win.held_ms;
+	if (err == NXS_CSI2_INERT)
+		return -ENODATA;
+	if (asked.win.settled && verdict[0] <= NXS_MAP_STATE_FAULT &&
+	    (!err || err == -EBUSY || err == -EPROTO)) {
+		answer->state = verdict[0];
+		answer->error = verdict[NXS_CORE_AT(NXS_MAP_REG_ERROR)];
+	}
+
+	return err;
+}
+
+/*
+ * A READY window at the door's own address moved its rows behind the
+ * adapter's controls: the adapter reads them again. The window's bus hold
+ * has ended, so the lock order stays the handler's, then the I2C
+ * adapter's. A window at an NXS Pod's main door moves no row of this door.
+ * A window at an epoch the core did not read the door at names rows by
+ * another description: the next format ask or session reads the door again.
+ */
+static void nxs_core_rows_moved(struct nxs_csi2_core *core, const struct nxs_door_commit *answer)
+{
+	if (answer->state == NXS_MAP_STATE_READY && answer->addr == core->client->addr &&
+	    answer->epoch == core->epoch && core->rows_moved)
+		core->rows_moved(core);
+}
+
+/*
+ * One commit window another committer asks for at a door this core serves:
+ * its own address, or an NXS Pod's main door one below. A door that reads
+ * unread is read first, and one that still does not read answers the
+ * errno of that read, save an NXS Pod's main door, which the header that
+ * read took still serves. The rows are the
+ * asker's, judged by the asker, so no STEP cell is read. The answer is the
+ * request with RUN_MS, the time held, and STATE and ERROR at the end. A
+ * window at the door's own address that ends READY, at the epoch the core
+ * read the door at, calls the adapter back.
+ * Returns 0 for a commit the door took, READY or FAULT, -ENODEV for no such
+ * door, -EINVAL for a malformed request, -EBUSY, -ENODATA or -ESTALE for a
+ * door BUSY, INERT or of another epoch at the first read, -EBUSY for BUSY
+ * after the silence, -EPROTO for a set the door did not take, -EBADMSG for a
+ * STATE outside the four, the errno of a read of the door, -EPROTONOSUPPORT
+ * for a device the driver does not serve, or the bus error.
+ */
+int nxs_csi2_core_door_commit(const struct nxs_door_commit *request,
+			      const struct nxs_door_row *rows, struct nxs_door_commit *answer)
+{
+	struct nxs_csi2_door_layout layout;
+	struct nxs_csi2_core *core;
+	int err;
+
+	*answer = *request;
+	answer->run_ms = 0;
+	answer->held_ms = 0;
+	answer->state = 0;
+	answer->error = 0;
+	err = nxs_core_check_request(request, rows);
+	if (err)
+		return err;
+	down_read(&nxs_core_doors_sem);
+	err = nxs_core_door(request->bus, request->addr, &core, &layout);
+	if (!err)
+		err = nxs_core_ask(core, &layout, request, rows, answer);
+	if (!err)
+		nxs_core_rows_moved(core, answer);
+	up_read(&nxs_core_doors_sem);
+
+	return err;
+}
+EXPORT_SYMBOL_GPL(nxs_csi2_core_door_commit);
+
+/*
+ * NXS_DOOR_COMMIT: the request in, its rows once their count is bounded,
+ * the window, then the answer out. A pointer a copy faults ends -EFAULT,
+ * before any transfer where it is the request's or the rows'.
+ */
+static long nxs_core_door_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+{
+	struct nxs_door_row rows[NXS_DOOR_ROWS_MAX];
+	void __user *user = (void __user *)arg;
+	struct nxs_door_commit request;
+	struct nxs_door_commit answer;
+	int err;
+
+	if (cmd != NXS_DOOR_COMMIT)
+		return -ENOTTY;
+	if (copy_from_user(&request, user, sizeof(request)))
+		return -EFAULT;
+	if (request.count > NXS_DOOR_ROWS_MAX)
+		return -EINVAL;
+	if (copy_from_user(rows, u64_to_user_ptr(request.rows), request.count * sizeof(*rows)))
+		return -EFAULT;
+	err = nxs_csi2_core_door_commit(&request, rows, &answer);
+	if (copy_to_user(user, &answer, sizeof(answer)))
+		return -EFAULT;
+
+	return err;
+}
+
+/* The request's layout is the same for a 32-bit program: only its pointer converts. */
+static const struct file_operations nxs_core_door_fops = {
+	.owner = THIS_MODULE,
+	.unlocked_ioctl = nxs_core_door_ioctl,
+	.compat_ioctl = compat_ptr_ioctl,
+	.llseek = noop_llseek,
+};
+
+static struct miscdevice nxs_core_door_dev = {
+	.minor = MISC_DYNAMIC_MINOR,
+	.name = "nxs-door",
+	.fops = &nxs_core_door_fops,
+};
 
 /* ---- the rows -------------------------------------------------------- */
 
@@ -999,8 +1530,34 @@ static bool nxs_core_row_active(const struct nxs_csi2_row *row)
 }
 
 /*
+ * The rows the core holds in effect, by nxs_csi2_effect: the row's id, its
+ * control's id past the base and its name.
+ */
+static const struct {
+	u16 id;
+	u32 cid;
+	const char *name;
+} nxs_core_effects[NXS_CSI2_EFFECTS] = {
+	[NXS_CSI2_EFFECT_GAIN] = {
+		.id = NXS_PARAM_ID_GAIN_MDB,
+		.cid = NXS_CSI2_CID_GAIN_IN_EFFECT(0),
+		.name = "Gain In Effect",
+	},
+};
+
+/* The row the control in effect @i holds, NULL while the door serves none. */
+static const struct nxs_csi2_row *nxs_core_effect_row(const struct nxs_csi2_core *core,
+						      unsigned int i)
+{
+	int index = nxs_csi2_core_row(core, nxs_core_effects[i].id);
+
+	return index >= 0 && index < core->param_count ? &core->rows[index] : NULL;
+}
+
+/*
  * Every row's control active or not by its STEP, the adapter's controls
- * on the rows among them, under the handler's lock.
+ * on the rows among them, under the handler's lock. A control in effect is
+ * active while the door serves its row.
  */
 static void nxs_core_activate_rows(struct nxs_csi2_core *core)
 {
@@ -1014,6 +1571,9 @@ static void nxs_core_activate_rows(struct nxs_csi2_core *core)
 		if (row->pair)
 			v4l2_ctrl_activate(row->pair, nxs_core_row_active(row));
 	}
+	for (i = 0; i < NXS_CSI2_EFFECTS; i++)
+		if (core->effect[i])
+			v4l2_ctrl_activate(core->effect[i], !!nxs_core_effect_row(core, i));
 }
 
 /*
@@ -1041,15 +1601,31 @@ void nxs_csi2_core_sync_ranges(struct nxs_csi2_core *core)
 					 &step, &def);
 		__v4l2_ctrl_modify_range(ctrl, min, max, step, def);
 	}
+	/*
+	 * A control in effect keeps the row's bounds with a step of 1, and the
+	 * default it was made at inside them.
+	 */
+	for (i = 0; i < NXS_CSI2_EFFECTS; i++) {
+		const struct nxs_csi2_row *row = nxs_core_effect_row(core, i);
+		struct v4l2_ctrl *ctrl = core->effect[i];
+		s64 min, max, def;
+		u64 step;
+
+		if (!ctrl || !row)
+			continue;
+		nxs_csi2_core_ctrl_range(row, true, &min, &max, &step, &def);
+		def = clamp_t(s64, ctrl->default_value, min, max);
+		__v4l2_ctrl_modify_range(ctrl, min, max, 1, def);
+	}
 	core->syncing = false;
 }
 EXPORT_SYMBOL_GPL(nxs_csi2_core_sync_ranges);
 
 /*
- * The controls follow the rows: their ranges and activation, and a core
- * control of a row not held its value in effect. Never called inside a
- * set: a value written into a control there would replace the value the
- * same request brings it.
+ * The controls follow the rows: their ranges and activation, a core
+ * control of a row not held its value in effect, and a control in effect
+ * its row's LIVE, held or not. Never called inside a set: a value written
+ * into a control there would replace the value the same request brings it.
  */
 static void nxs_core_sync_controls(struct nxs_csi2_core *core)
 {
@@ -1066,8 +1642,35 @@ static void nxs_core_sync_controls(struct nxs_csi2_core *core)
 			continue;
 		nxs_core_sync_ctrl(row->ctrl, val);
 	}
+	for (i = 0; i < NXS_CSI2_EFFECTS; i++) {
+		const struct nxs_csi2_row *row = nxs_core_effect_row(core, i);
+
+		if (core->effect[i] && row)
+			nxs_core_sync_ctrl(core->effect[i], nxs_csi2_row_s64(row, row->live));
+	}
 	core->syncing = false;
 }
+
+/*
+ * Row @index's control in effect at @value, a cell of the row, with no
+ * transfer: an adapter's own commit of the row answered 0, and no read of
+ * the rows follows it. Under the handler's lock, inside a set of another
+ * control too: a set never carries a read-only control. A row no control
+ * in effect holds changes nothing.
+ */
+void nxs_csi2_core_set_in_effect(struct nxs_csi2_core *core, unsigned int index, u32 value)
+{
+	const struct nxs_csi2_row *row;
+	unsigned int i;
+
+	if (index >= core->param_count)
+		return;
+	row = &core->rows[index];
+	for (i = 0; i < NXS_CSI2_EFFECTS; i++)
+		if (core->effect[i] && nxs_core_effect_row(core, i) == row)
+			nxs_core_sync_ctrl(core->effect[i], nxs_csi2_row_s64(row, value));
+}
+EXPORT_SYMBOL_GPL(nxs_csi2_core_set_in_effect);
 
 /*
  * After a run the map repaints every range and LIVE: the rows follow, and
@@ -1344,12 +1947,17 @@ static u32 nxs_core_row_value(const struct nxs_csi2_row *row)
 static int nxs_core_s_ctrl(struct v4l2_ctrl *ctrl)
 {
 	struct nxs_csi2_row *row = ctrl->priv;
-	struct nxs_csi2_core *core = row->core;
+	struct nxs_csi2_core *core = row ? row->core : NULL;
 	struct nxs_csi2_rows rows = { };
 	int err;
 
-	/* The handler's lock is the adapter's, held by the framework. A control whose row left the door sets nothing. */
-	if (!core || core->syncing)
+	/*
+	 * The handler's lock is the adapter's, held by the framework. A control
+	 * whose row left the door sets nothing, nor does one a set meets
+	 * between its creation and its row: no priv yet, or a row whose ctrl
+	 * is not it yet.
+	 */
+	if (!core || core->syncing || row->ctrl != ctrl)
 		return 0;
 	nxs_csi2_core_stage(core, row->index, nxs_core_row_value(row));
 	nxs_csi2_rows_add(&rows, row->index);
@@ -1362,7 +1970,8 @@ static int nxs_core_s_ctrl(struct v4l2_ctrl *ctrl)
 /*
  * A read-only row, and the trigger the host tool may convert, read LIVE. A
  * read-only row that serves ROW_UNREAD has no reading yet: its control
- * keeps its value and reads inactive until the first reading.
+ * keeps its value and reads inactive until the first reading. A control
+ * on no row, or on none yet, keeps its value.
  */
 static int nxs_core_g_volatile_ctrl(struct v4l2_ctrl *ctrl)
 {
@@ -1370,7 +1979,7 @@ static int nxs_core_g_volatile_ctrl(struct v4l2_ctrl *ctrl)
 	s64 val;
 	int err;
 
-	if (!row->core)
+	if (!row || !row->core || row->ctrl != ctrl)
 		return 0;
 	err = nxs_csi2_core_read_live(row->core, row->index);
 	if (err)
@@ -1544,11 +2153,46 @@ static int nxs_core_new_custom(struct nxs_csi2_core *core, struct v4l2_ctrl_hand
 }
 
 /*
+ * A control of the core's own for each row the adapter names in in_effect
+ * and the door serves: read-only on the row's bounds with a step of 1, at
+ * the row's LIVE. A value in effect is the device's, which the row's STEP
+ * does not round. It is not volatile, so a read transfers nothing, and the
+ * refresh keeps it.
+ * Its default is the LIVE it was made at, which the refresh leaves, so a
+ * refresh that moves the value raises a value event alone. It carries no
+ * ops and no row: nothing sets it but the core.
+ */
+static void nxs_core_new_effects(struct nxs_csi2_core *core, struct v4l2_ctrl_handler *hdl)
+{
+	unsigned int i;
+
+	for (i = 0; i < NXS_CSI2_EFFECTS; i++) {
+		const struct nxs_csi2_row *row = nxs_core_effect_row(core, i);
+		struct v4l2_ctrl_config cfg = {
+			.id = core->cid_base + nxs_core_effects[i].cid,
+			.name = nxs_core_effects[i].name,
+			.type = V4L2_CTRL_TYPE_INTEGER,
+			.flags = V4L2_CTRL_FLAG_READ_ONLY,
+		};
+
+		if (!(core->in_effect & BIT(i)) || !row)
+			continue;
+		nxs_csi2_core_ctrl_range(row, true, &cfg.min, &cfg.max, &cfg.step, &cfg.def);
+		cfg.step = 1;
+		cfg.def = clamp_t(s64, nxs_csi2_row_s64(row, row->live), cfg.min, cfg.max);
+		core->effect[i] = v4l2_ctrl_new_custom(hdl, &cfg, NULL);
+	}
+}
+
+/*
  * The core's controls on the adapter's handler, one per row the core
  * offers: the trigger menu, the test pattern menu, the black level, the
- * temperature and a control named by each custom row. A row no driver
- * offers is logged. The adapter creates its own controls for the rows it
- * maps to its framework's.
+ * temperature and a control named by each custom row, then a control in
+ * effect for each row the adapter names. A row no driver offers is
+ * logged. The adapter creates its own controls for the rows it maps to
+ * its framework's. The caller holds no lock of the handler: the
+ * framework takes it to add each control, and the activation takes it
+ * once, so a sub-device registered before its map answered takes them too.
  */
 int nxs_csi2_core_init_controls(struct nxs_csi2_core *core, struct v4l2_ctrl_handler *hdl,
 				u32 cid_base)
@@ -1582,7 +2226,10 @@ int nxs_csi2_core_init_controls(struct nxs_csi2_core *core, struct v4l2_ctrl_han
 		if (err)
 			return err;
 	}
+	nxs_core_new_effects(core, hdl);
+	mutex_lock(hdl->lock);
 	nxs_core_activate_rows(core);
+	mutex_unlock(hdl->lock);
 
 	return hdl->error;
 }
@@ -1760,6 +2407,7 @@ static void nxs_core_release(void *data)
 {
 	struct nxs_csi2_core *core = data;
 
+	nxs_csi2_core_leave(core);
 	kvfree(core->desc);
 	kvfree(core->detached);
 	kvfree(core->rows);
@@ -1773,8 +2421,8 @@ static void nxs_core_release(void *data)
 /*
  * The header's identity, release and door, its counts and its region
  * table, into the core. -ENODEV for a door this core does not read: no
- * MAP_ID of the interface, a release of another MAJOR or a later MINOR, a
- * device's main door, or counts and regions past the layout.
+ * MAP_ID of the interface, a release of another MAJOR, a device's main door,
+ * or counts and regions past the layout.
  */
 static int nxs_core_take_header(struct nxs_csi2_core *core, const u8 *hdr)
 {
@@ -1792,10 +2440,10 @@ static int nxs_core_take_header(struct nxs_csi2_core *core, const u8 *hdr)
 	}
 	for (i = 0; i < ARRAY_SIZE(core->release); i++)
 		core->release[i] = hdr[NXS_MAP_REG_RELEASE + i];
-	if (core->release[0] != NXS_CORE_LAYOUT_MAJOR || core->release[1] > NXS_CORE_LAYOUT_MINOR) {
-		dev_err(dev, "camera door at 0x%02x: release %u.%u.%u, this driver reads layout %u.%u and the minors below it\n",
-			addr, core->release[0], core->release[1], core->release[2],
-			NXS_CORE_LAYOUT_MAJOR, NXS_CORE_LAYOUT_MINOR);
+	if (core->release[0] != NXS_CORE_LAYOUT_MAJOR) {
+		dev_err(dev, "camera door at 0x%02x: release %u.%u.%u of another MAJOR, this driver of release %s reads MAJOR %u at any MINOR\n",
+			addr, core->release[0], core->release[1], core->release[2], NXS_VERSION,
+			NXS_CORE_LAYOUT_MAJOR);
 		return -ENODEV;
 	}
 	if (hdr[NXS_MAP_REG_DOOR] != NXS_DOOR_DRIVER) {
@@ -1857,8 +2505,8 @@ static int nxs_core_write_page(struct nxs_csi2_core *core, bool locked, unsigned
 {
 	const u8 page[NXS_MAP_REG_DESC_PAGE_LEN] = { p & 0xff, (p >> 8) & 0xff };
 
-	return nxs_core_xfer(core->client, locked, NXS_MAP_REG_DESC_PAGE, page, sizeof(page),
-			     NULL, 0);
+	return nxs_core_xfer(core->client, core->client->addr, locked, NXS_MAP_REG_DESC_PAGE, page,
+			     sizeof(page), NULL, 0);
 }
 
 /*
@@ -2052,11 +2700,14 @@ static int nxs_core_init(struct nxs_csi2_core *core, struct i2c_client *client, 
 	core->read = false;
 	core->param_count = 0;
 	if (!core->managed) {
+		INIT_LIST_HEAD(&core->door.node);
+		spin_lock_init(&core->door.lock);
 		err = devm_add_action_or_reset(dev, nxs_core_release, core);
 		if (err)
 			return err;
 		core->managed = true;
 	}
+	nxs_core_publish(core, false, false);
 	/* The host reads the header in one latched transaction (§3). */
 	if (nxs_core_read_max(client->adapter) < NXS_MAP_LATCH_SIZE) {
 		dev_err(dev, "camera door at 0x%02x: the adapter reads at most %zu bytes at once, the header takes %u in one read\n",
@@ -2070,6 +2721,7 @@ static int nxs_core_init(struct nxs_csi2_core *core, struct i2c_client *client, 
 		err = nxs_core_take_header(core, hdr);
 		if (err)
 			return err;
+		nxs_core_publish(core, true, false);
 		if (!core->desc_size || !hdr[NXS_MAP_REG_PERSONALITY_COUNT]) {
 			dev_dbg(dev, "camera door at 0x%02x serves no personality yet\n", client->addr);
 			return -ENOENT;
@@ -2123,6 +2775,7 @@ static int nxs_core_init(struct nxs_csi2_core *core, struct i2c_client *client, 
 		return err;
 	nxs_core_repoint(core, locked);
 	core->read = true;
+	nxs_core_publish(core, true, true);
 
 	return 0;
 }
@@ -2172,6 +2825,19 @@ int nxs_csi2_core_reread_locked(struct nxs_csi2_core *core)
 	return nxs_core_reread(core, true);
 }
 EXPORT_SYMBOL_GPL(nxs_csi2_core_reread_locked);
+
+static int __init nxs_core_module_init(void)
+{
+	return misc_register(&nxs_core_door_dev);
+}
+
+static void __exit nxs_core_module_exit(void)
+{
+	misc_deregister(&nxs_core_door_dev);
+}
+
+module_init(nxs_core_module_init);
+module_exit(nxs_core_module_exit);
 
 MODULE_DESCRIPTION("A camera door of the NXS Device Interface, for the drivers that serve it");
 MODULE_AUTHOR("Aliensense");

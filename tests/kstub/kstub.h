@@ -35,6 +35,10 @@ typedef int8_t s8;
 typedef int16_t s16;
 typedef int32_t s32;
 typedef int64_t s64;
+typedef uint8_t __u8;
+typedef uint16_t __u16;
+typedef uint32_t __u32;
+typedef uint64_t __u64;
 
 #define U16_MAX		((u16)~0U)
 #define U32_MAX		((u32)~0U)
@@ -69,6 +73,7 @@ typedef int64_t s64;
 #define round_down(x, y)	((x) & ~((__typeof__(x))((y) - 1)))
 #define DIV_ROUND_CLOSEST_ULL(x, d)	(((unsigned long long)(x) + (d) / 2) / (d))
 #define DIV64_U64_ROUND_UP(ll, d)	(((u64)(ll) + (d) - 1) / (d))
+#define BIT(n)			(1UL << (n))
 #define BIT_ULL(n)		(1ULL << (n))
 #define GENMASK_ULL(h, l)	((~0ULL >> (63 - (h))) & (~0ULL << (l)))
 #define DIV_ROUND_UP(n, d)	(((n) + (d) - 1) / (d))
@@ -87,8 +92,16 @@ typedef int64_t s64;
 #define MODULE_AUTHOR(s)	extern int kstub_module_author
 #define MODULE_LICENSE(s)	extern int kstub_module_license
 #define MODULE_VERSION(s)	const char *const kstub_module_version = s
+/* The module's load and unload, which the test calls. */
+#define module_init(fn)		int kstub_module_init(void) { return fn(); }
+#define module_exit(fn)		void kstub_module_exit(void) { fn(); }
+#define __init
+#define __exit
+#define THIS_MODULE		NULL
 
 extern const char *const kstub_module_version;
+int kstub_module_init(void);
+void kstub_module_exit(void);
 
 static inline u64 div_u64(u64 dividend, u32 divisor)
 {
@@ -108,6 +121,71 @@ static inline int fls64(u64 x)
 static inline unsigned long __ffs64(u64 x)
 {
 	return __builtin_ctzll(x);
+}
+
+/* The ioctl number of <linux/ioctl.h>: direction, size, type and number. */
+#define _IOC(dir, type, nr, size)	(((dir) << 30) | ((size) << 16) | ((type) << 8) | (nr))
+#define _IOWR(type, nr, t)		_IOC(3U, (type), (nr), sizeof(t))
+
+/* ---- lists ---------------------------------------------------------- */
+
+struct list_head {
+	struct list_head *next;
+	struct list_head *prev;
+};
+
+#define LIST_HEAD(name)	struct list_head name = { &(name), &(name) }
+
+static inline void INIT_LIST_HEAD(struct list_head *list)
+{
+	list->next = list;
+	list->prev = list;
+}
+
+static inline void list_add_tail(struct list_head *entry, struct list_head *head)
+{
+	entry->prev = head->prev;
+	entry->next = head;
+	head->prev->next = entry;
+	head->prev = entry;
+}
+
+static inline void list_del(struct list_head *entry)
+{
+	entry->prev->next = entry->next;
+	entry->next->prev = entry->prev;
+	entry->next = NULL;
+	entry->prev = NULL;
+}
+
+#define list_for_each_entry(pos, head, member) \
+	for ((pos) = container_of((head)->next, __typeof__(*(pos)), member); \
+	     &(pos)->member != (head); \
+	     (pos) = container_of((pos)->member.next, __typeof__(*(pos)), member))
+
+/* ---- time ----------------------------------------------------------- */
+
+typedef s64 ktime_t;
+
+/* The test's clock, in ns: the host's sleeps advance it. */
+ktime_t ktime_get(void);
+
+static inline s64 ktime_ms_delta(ktime_t later, ktime_t earlier)
+{
+	return (later - earlier) / 1000000;
+}
+
+/* The first byte of @s that is not @c, NULL for none. */
+static inline void *memchr_inv(const void *s, int c, size_t n)
+{
+	const u8 *p = s;
+	size_t i;
+
+	for (i = 0; i < n; i++)
+		if (p[i] != (u8)c)
+			return (void *)(p + i);
+
+	return NULL;
 }
 
 static inline size_t strscpy(char *dst, const char *src, size_t n)
@@ -240,6 +318,13 @@ void kstub_mutex_init(struct mutex *lock, const char *name);
 void kstub_mutex_lock(struct mutex *lock, const char *func);
 void kstub_mutex_unlock(struct mutex *lock, const char *func);
 void kstub_lockdep_assert_held(const struct mutex *lock, const char *func);
+/*
+ * Another thread holds @lock in @section, which the test runs: the next
+ * take of @lock waits for that holder, so @section runs to its release
+ * before the take returns. @section takes and releases @lock itself. A
+ * NULL @lock cancels it.
+ */
+void kstub_mutex_held_elsewhere(struct mutex *lock, void (*section)(void));
 
 #define mutex_init(lock)		kstub_mutex_init(lock, #lock)
 #define mutex_lock(lock)		kstub_mutex_lock(lock, __func__)
@@ -249,6 +334,42 @@ void kstub_lockdep_assert_held(const struct mutex *lock, const char *func);
 static inline void mutex_destroy(struct mutex *lock)
 {
 	(void)lock;
+}
+
+/*
+ * A read-write semaphore and a spinlock as the kernel's, on one thread: a
+ * take that would wait for the test's own holder, and a release of a lock
+ * not held, print a line that names the lock and abort the test.
+ */
+struct rw_semaphore {
+	const char *name;
+	unsigned int readers;
+	bool writer;
+};
+
+typedef struct {
+	bool held;
+} spinlock_t;
+
+#define DECLARE_RWSEM(sem)	struct rw_semaphore sem = { .name = #sem }
+
+void kstub_down_read(struct rw_semaphore *sem, const char *func);
+void kstub_up_read(struct rw_semaphore *sem, const char *func);
+void kstub_down_write(struct rw_semaphore *sem, const char *func);
+void kstub_up_write(struct rw_semaphore *sem, const char *func);
+void kstub_spin_lock(spinlock_t *lock, const char *func);
+void kstub_spin_unlock(spinlock_t *lock, const char *func);
+
+#define down_read(sem)		kstub_down_read(sem, __func__)
+#define up_read(sem)		kstub_up_read(sem, __func__)
+#define down_write(sem)		kstub_down_write(sem, __func__)
+#define up_write(sem)		kstub_up_write(sem, __func__)
+#define spin_lock(lock)		kstub_spin_lock(lock, __func__)
+#define spin_unlock(lock)	kstub_spin_unlock(lock, __func__)
+
+static inline void spin_lock_init(spinlock_t *lock)
+{
+	lock->held = false;
 }
 
 void kstub_log(const struct device *dev, const char *level, const char *fmt, ...)
@@ -346,13 +467,34 @@ struct i2c_adapter_quirks {
 	u16 max_comb_2nd_msg_len;
 };
 
+/* Another client's transfers that wait for the bus lock at once, at most. */
+#define KSTUB_WAITING_MAX	16
+
 struct i2c_adapter {
 	const struct i2c_adapter_quirks *quirks;
+	/* The adapter's number, i2c-N. */
+	int nr;
 	/* The test's device behind the adapter, and its transfer hook. */
 	void *fake;
 	int (*xfer)(void *fake, struct i2c_msg *msgs, int n, bool locked);
 	/* Depth of the bus lock the caller holds. */
 	int locked;
+	/*
+	 * The test runs another client, as another thread would: its
+	 * i2c_transfer() while the bus is held waits, as the I2C core's lock
+	 * makes it, and goes out when the holder releases the bus.
+	 */
+	bool other_client;
+	struct {
+		struct i2c_msg *msgs;
+		int num;
+	} waiting[KSTUB_WAITING_MAX];
+	unsigned int nr_waiting;
+	/*
+	 * Another thread blocked in i2c_lock_bus() while the bus is held: it
+	 * runs once, after the waiting transfers, when the holder releases it.
+	 */
+	void (*released)(struct i2c_adapter *adap);
 	/* Transfers that broke the lock rule: __i2c_transfer unlocked, i2c_transfer locked. */
 	int lock_errors;
 	/* Transfers the quirks refused, as the I2C core does: a read past max_read_len. */
@@ -379,10 +521,68 @@ static inline void *i2c_get_clientdata(const struct i2c_client *client)
 	return client->clientdata;
 }
 
+static inline int i2c_adapter_id(struct i2c_adapter *adap)
+{
+	return adap->nr;
+}
+
 int i2c_transfer(struct i2c_adapter *adap, struct i2c_msg *msgs, int num);
 int __i2c_transfer(struct i2c_adapter *adap, struct i2c_msg *msgs, int num);
 void i2c_lock_bus(struct i2c_adapter *adap, unsigned int flags);
 void i2c_unlock_bus(struct i2c_adapter *adap, unsigned int flags);
+
+/* ---- a character device and user memory ---------------------------- */
+
+#define __user
+#define MISC_DYNAMIC_MINOR	255
+
+typedef long long loff_t;
+
+struct file;
+struct module;
+
+struct file_operations {
+	struct module *owner;
+	long (*unlocked_ioctl)(struct file *file, unsigned int cmd, unsigned long arg);
+	long (*compat_ioctl)(struct file *file, unsigned int cmd, unsigned long arg);
+	loff_t (*llseek)(struct file *file, loff_t offset, int whence);
+};
+
+struct file {
+	const struct file_operations *f_op;
+	void *private_data;
+};
+
+struct miscdevice {
+	int minor;
+	const char *name;
+	const struct file_operations *fops;
+};
+
+/* The device misc_register() took, NULL while none is. */
+extern struct miscdevice *kstub_misc;
+int misc_register(struct miscdevice *misc);
+void misc_deregister(struct miscdevice *misc);
+/* As the kernel's: a 32-bit task's argument as a pointer, to the native ioctl. */
+long compat_ptr_ioctl(struct file *file, unsigned int cmd, unsigned long arg);
+loff_t noop_llseek(struct file *file, loff_t offset, int whence);
+
+static inline void __user *u64_to_user_ptr(u64 v)
+{
+	return (void __user *)(uintptr_t)v;
+}
+
+/*
+ * A user address the copies fault at, and one only the copies in fault
+ * at, NULL for none. A copy in takes the bytes before the fault and zeroes
+ * the rest, as the kernel's does. A copy out whose span holds the fault,
+ * or a copy from or to NULL, copies nothing. Each returns the bytes it did
+ * not copy.
+ */
+extern const void *kstub_user_fault;
+extern const void *kstub_user_fault_in;
+unsigned long copy_from_user(void *to, const void __user *from, unsigned long n);
+unsigned long copy_to_user(void __user *to, const void *from, unsigned long n);
 
 /* ---- media bus codes ----------------------------------------------- */
 
@@ -543,9 +743,17 @@ int __v4l2_ctrl_modify_range(struct v4l2_ctrl *ctrl, s64 min, s64 max, u64 step,
 int __v4l2_ctrl_s_ctrl(struct v4l2_ctrl *ctrl, s32 val);
 int __v4l2_ctrl_s_ctrl_int64(struct v4l2_ctrl *ctrl, s64 val);
 void v4l2_ctrl_activate(struct v4l2_ctrl *ctrl, bool active);
+/* The v4l2_ctrl_activate() calls without the handler's lock, which the kernel's assumes held. */
+extern unsigned int kstub_unlocked_activations;
 /* The handler's lock, as the kernel's inline forms take it: the abort line names the caller. */
 #define v4l2_ctrl_lock(ctrl)	kstub_mutex_lock((ctrl)->handler->lock, __func__)
 #define v4l2_ctrl_unlock(ctrl)	kstub_mutex_unlock((ctrl)->handler->lock, __func__)
+/*
+ * Set by a test: called with each new control once it is on its handler and
+ * its creator's fields are set, under no lock, as another client's ioctl
+ * may meet it before the driver's next line runs.
+ */
+extern void (*kstub_ctrl_added)(struct v4l2_ctrl *ctrl);
 /* The control of @id on @hdl, NULL for none. */
 struct v4l2_ctrl *kstub_ctrl_find(const struct v4l2_ctrl_handler *hdl, u32 id);
 /* The controls on @hdl. */

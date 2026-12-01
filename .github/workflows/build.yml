@@ -47,6 +47,12 @@ jobs:
           ls -l output/
           test -f "output/nxs-modalix_${RELEASE}_arm64.deb"
 
+      - name: The receiver starts each capture node's own camera door
+        run: |
+          set -euo pipefail
+          docker run --rm -v nxs-modalix-work:/build -v "$PWD":/repo:ro nxs-modalix-build \
+            /repo/build/test-receiver.sh
+
       - name: Inspect the package
         run: |
           set -euo pipefail

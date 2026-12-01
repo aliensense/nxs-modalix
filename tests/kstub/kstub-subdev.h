@@ -156,6 +156,11 @@ struct v4l2_fh {
 	int unused;
 };
 
+/* A client's handle on the sub-device's node. */
+struct v4l2_subdev_fh {
+	struct v4l2_fh vfh;
+};
+
 struct v4l2_event_subscription {
 	u32 type;
 	u32 id;
@@ -187,6 +192,7 @@ struct v4l2_subdev_ops {
 
 struct v4l2_subdev_internal_ops {
 	int (*init_state)(struct v4l2_subdev *sd, struct v4l2_subdev_state *state);
+	int (*open)(struct v4l2_subdev *sd, struct v4l2_subdev_fh *fh);
 };
 
 struct v4l2_subdev {

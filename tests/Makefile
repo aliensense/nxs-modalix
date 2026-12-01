@@ -10,7 +10,7 @@ CFLAGS := -std=gnu11 -O1 -g $(SANITIZE) -Wall -Wextra -Werror -Wno-unused-parame
 	-Wno-sign-compare -Wno-missing-field-initializers -Wno-pointer-sign -Ikstub -I. -I$(I2C)
 SRCS := test-core.c test-adapter.c fake-door.c kstub/kstub.c kstub/kstub-subdev.c \
 	$(I2C)/nxs-csi2-core.c
-HDRS := adapter.h fake-door.h kstub/kstub.h kstub/kstub-subdev.h $(I2C)/nxs-csi2-core.h \
+HDRS := adapter.h fake-door.h kstub/kstub.h kstub/kstub-subdev.h $(I2C)/nxs-csi2-core.h $(I2C)/nxs-door.h \
 	$(I2C)/nxs-csi2-map.h $(I2C)/nxs-csi2.c
 
 test: test-core

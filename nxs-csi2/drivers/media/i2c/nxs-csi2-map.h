@@ -3,7 +3,7 @@
  * nxs-csi2-map.h - the NXS map's driver-door header, what a kernel driver knows
  *
  * generated from constants/nxs_map.yaml, constants/driver_image.yaml,
- * constants/personality.yaml and apps/zephyr/nxs-v1.0/VERSION by
+ * constants/personality.yaml and apps/zephyr/nxs-firmware/VERSION by
  * scripts/generate-constants.py --linux-out.
  * Do not edit by hand: those files are the one source, and
  * scripts/vendor-driver-map.sh writes this file into a driver repository.
@@ -61,7 +61,10 @@
  * set's commit in, 9 ms on a pod. The host reads it, writes `COMMIT`, keeps
  * the bus silent that long and reads `STATE` once; BUSY then is the
  * device's failure. A pod computes it from the kinds of the staged rows and
- * `BOUND_LATENESS_MS`.
+ * `BOUND_LATENESS_MS`. While `STATE` reads BUSY it reads the bound left of
+ * the run in flight, the time painted for its set less the time since its
+ * `COMMIT` stop, 0 past it: a host that finds BUSY waits it once and reads
+ * `STATE` again. At the run's end it reads the marked set's time again.
  */
 #define NXS_MAP_REG_RUN_MS	0x0010
 #define NXS_MAP_REG_RUN_MS_LEN	2
@@ -92,17 +95,21 @@
  */
 #define NXS_MAP_REG_MODULE_KIND	0x0018
 /*
- * Wrapping count of changes of the description: 0 until the first load,
- * then +1 on every load, so a host that reads it before and after a
- * description read knows the bytes are one description.
+ * Wrapping count of changes of the description the door serves: 0 until the
+ * first load, then +1 on every load, so a host that reads it before and
+ * after a description read knows the bytes are one description. The camera
+ * door's moves at a load or a clear of the camera personality alone, the
+ * NXS Pod door's at a load of any personality. It reads 0 while a load the
+ * NXS Pod has not followed moves a personality the door describes: the
+ * camera door's alone, any at the NXS Pod door.
  */
 #define NXS_MAP_REG_DESCRIPTOR_EPOCH	0x001E
 #define NXS_MAP_REG_FW_VERSION_PATCH	0x001F
 /*
  * `RELEASE_VALUE`, u32 LE: the release this device runs, its MAJOR, MINOR
- * and PATCH one byte each from the low byte up, then 0. A host accepts its
- * own MAJOR with a MINOR at or below its own, and refuses any other
- * release.
+ * and PATCH one byte each from the low byte up, then 0. A host reads a
+ * device of its own MAJOR at any MINOR and PATCH and ignores the cells, ids
+ * and record types it does not know. It refuses another MAJOR.
  */
 #define NXS_MAP_REG_RELEASE	0x0026
 #define NXS_MAP_REG_RELEASE_LEN	4
@@ -149,7 +156,8 @@
 #define NXS_MAP_STATE_READY	1
 /*
  * A commit runs and the device masters its own bus. The host sends nothing
- * until the painted `RUN_MS` has passed.
+ * until the painted `RUN_MS` has passed. `RUN_MS` reads the bound left of
+ * the run.
  */
 #define NXS_MAP_STATE_BUSY	2
 /*
@@ -196,6 +204,12 @@
  * main door that lists none serves the serial and the build.
  */
 #define NXS_REGION_TYPE_DEVICE	5
+/*
+ * A main door's description of the device's own outputs: the output rows
+ * and the generation they belong to. A device that lists none describes no
+ * output, and a host reads none.
+ */
+#define NXS_REGION_TYPE_OUTPUTS	6
 
 /*
  * RegionField: Byte offsets inside one entry of `MapReg::REGION_TABLE`,
@@ -266,7 +280,7 @@
 #define NXS_MODULE_KIND_FIXED	3
 /*
  * A compute module that serves this map and runs schedules on its own
- * executor (`Cmd::ACTIVATE_SLOT`). An NXS Module is one.
+ * executor (`Cmd::ACTIVATE`). An NXS Module is one.
  */
 #define NXS_MODULE_KIND_MODULE	4
 
@@ -279,7 +293,7 @@
 #define NXS_PARAM_ID_CUSTOM	0
 /*
  * 0 standby, 1 streaming or sampling; an enum; kind GATE. A personality
- * that serves one has a gate.
+ * that serves one has a gate, and every camera personality serves one.
  */
 #define NXS_PARAM_ID_STREAM	1
 /*
@@ -357,6 +371,23 @@
  * Camera serves its own.
  */
 #define NXS_PARAM_ID_PART	268
+/*
+ * The image processor's automatic exposure: 0 off, 1 on; an enum; kind
+ * APPLY.
+ */
+#define NXS_PARAM_ID_AUTO_EXPOSURE	269
+/*
+ * The image processor's automatic white balance: 0 off, 1 on; an enum; kind
+ * APPLY.
+ */
+#define NXS_PARAM_ID_AUTO_WHITE_BALANCE	270
+/*
+ * What the head adds to the pulse's low time under a pulse-width trigger,
+ * in nanoseconds at the mode and the line in effect; unit `ns`; read-only.
+ * The personality's run stores it in the run value the row names at
+ * `ROW_BOUND_MIN_AT` and `ROW_BOUND_MAX_AT`.
+ */
+#define NXS_PARAM_ID_TRIGGER_OFFSET_NS	271
 /*
  * The device's row: records the sample queue keeps before it overwrites the
  * oldest; unit `rec`; kind APPLY.
@@ -505,7 +536,8 @@
  * An enum row: `COUNT` u16 LE values in the device's order, or u32 LE
  * values under `ROW_TYPE_WIDE`. A range row: min, max and step as u32 LE,
  * then `FRESH_MS` at `ROW_FRESH_MS_AT`, the run values of the device-read
- * bounds at `ROW_BOUND_MIN_AT` and `ROW_BOUND_MAX_AT`, the rest 0.
+ * bounds at `ROW_BOUND_MIN_AT` and `ROW_BOUND_MAX_AT`, a custom APPLY row's
+ * staged run value at `ROW_CUSTOM_RUN_AT`, the rest 0.
  */
 #define NXS_ROW_FIELD_VALUES	32
 #define NXS_ROW_FIELD_VALUES_LEN	32
@@ -838,7 +870,7 @@ static inline unsigned int nxs_csi2_data_type_pixel_bits(unsigned int code)
  * `PRESENTATION` how the rows read: a display unit and a decimal
  * exponent per `PARAMS` row, then a name per value of the rows that
  * carry names; `MODEL` the model asset a module personality names, its
- * name and SHA-256 in the `ModelField` layout; `INSTANCE_CAL` the
+ * name and SHA-256 in the `FileField` layout; `INSTANCE_CAL` the
  * calibration a personality takes, its record's layout and size and the
  * names of its procedures in the `InstanceCalField` layout;
  * `VENDOR_BASE`..`VENDOR_BASE + 15` are never interpreted. A new record
@@ -925,7 +957,7 @@ static inline unsigned int nxs_csi2_data_type_pixel_bits(unsigned int code)
 #define NXS_TRAILER_RECORD_PRESENTATION	21
 /*
  * the model asset a module personality names, `MODEL_SIZE` bytes in the
- * `ModelField` layout of constants/nxs_map.yaml: the asset's name and its
+ * `FileField` layout of constants/nxs_map.yaml: the asset's name and its
  * SHA-256; the switch converges the NXS Module's model partition to the
  * asset of that hash, and an NXS Module refuses a personality whose model
  * is absent

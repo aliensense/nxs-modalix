@@ -171,6 +171,17 @@ int adapter_try_fmt(struct i2c_client *client, struct v4l2_mbus_framefmt *fmt)
 	return adapter_set_fmt_which(client, V4L2_SUBDEV_FORMAT_TRY, fmt);
 }
 
+int adapter_open(struct i2c_client *client)
+{
+	struct nxs_csi2 *priv = adapter_of(client);
+	struct v4l2_subdev_fh fh = { };
+
+	if (!priv->sd.internal_ops || !priv->sd.internal_ops->open)
+		return 0;
+
+	return priv->sd.internal_ops->open(&priv->sd, &fh);
+}
+
 int adapter_s_stream(struct i2c_client *client, bool on)
 {
 	struct nxs_csi2 *priv = adapter_of(client);

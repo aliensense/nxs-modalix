@@ -52,6 +52,11 @@ int adapter_get_fmt(struct i2c_client *client, struct v4l2_mbus_framefmt *fmt);
 int adapter_set_fmt(struct i2c_client *client, struct v4l2_mbus_framefmt *fmt);
 /* A try format set of @fmt, which takes the format the sub-device reports. */
 int adapter_try_fmt(struct i2c_client *client, struct v4l2_mbus_framefmt *fmt);
+/*
+ * A client opens the sub-device's node, as the kernel's subdev_open() calls
+ * the open op: under no lock. 0 for a sub-device without the op.
+ */
+int adapter_open(struct i2c_client *client);
 /* A stream start or stop, outside the lock as the framework calls it: the op takes the lock. */
 int adapter_s_stream(struct i2c_client *client, bool on);
 bool adapter_streaming(struct i2c_client *client);

@@ -24,6 +24,11 @@ void usleep_range(unsigned long min_us, unsigned long max_us)
 		fake_clock->now_us += min_us;
 }
 
+ktime_t ktime_get(void)
+{
+	return fake_clock ? (ktime_t)fake_clock->now_us * 1000 : 0;
+}
+
 static void put16(u8 *p, u16 v)
 {
 	p[0] = v & 0xff;
@@ -236,7 +241,7 @@ static void fake_write(struct fake_door *door, u16 reg, const u8 *data, unsigned
 		return;
 	if (door->commit_count < ARRAY_SIZE(door->commits))
 		door->commits[door->commit_count++] = commit;
-	if (commit == NXS_COMMIT_APPLY)
+	if (commit == NXS_COMMIT_APPLY && !door->drop_commit)
 		fake_apply(door);
 	else if (commit == NXS_COMMIT_DISCARD)
 		memset(door->marked, 0, sizeof(door->marked));
@@ -267,23 +272,12 @@ static void fake_read(struct fake_door *door, u16 reg, u8 *buf, unsigned int len
 	door->desc_size = door->next_desc_size;
 }
 
-static int fake_xfer(void *fake, struct i2c_msg *msgs, int n, bool locked)
+/* The transfer's effect on the door: a cut, a write or a read. */
+static int fake_serve(struct fake_door *door, struct i2c_msg *msgs, int n, u16 reg)
 {
-	struct fake_door *door = fake;
-	struct fake_xfer *x = door->log_count < FAKE_LOG_MAX ? &door->log[door->log_count++] : NULL;
-	u16 reg;
-
-	if (n < 1 || msgs[0].flags & I2C_M_RD || msgs[0].len < 2)
-		return -EINVAL;
-	reg = msgs[0].buf[0] << 8 | msgs[0].buf[1];
-	if (x) {
-		x->read = n == 2;
-		x->locked = locked;
-		x->reg = reg;
-		x->len = n == 2 ? msgs[1].len : msgs[0].len - 2u;
-		x->first = msgs[0].len > 2 ? msgs[0].buf[2] : 0;
-		x->at_us = door->now_us;
-	}
+	if (door->silent ||
+	    (msgs[0].addr != door->client.addr && msgs[0].addr + 1 != door->client.addr))
+		return -ENXIO;
 	if (n == 2 && door->cut_read == reg) {
 		door->cut_read = -1;
 		return -EIO;
@@ -305,9 +299,39 @@ static int fake_xfer(void *fake, struct i2c_msg *msgs, int n, bool locked)
 	return n;
 }
 
+static int fake_xfer(void *fake, struct i2c_msg *msgs, int n, bool locked)
+{
+	struct fake_door *door = fake;
+	struct fake_xfer *x = door->log_count < FAKE_LOG_MAX ? &door->log[door->log_count++] : NULL;
+	u16 reg;
+	int ret;
+
+	if (n < 1 || msgs[0].flags & I2C_M_RD || msgs[0].len < 2)
+		return -EINVAL;
+	reg = msgs[0].buf[0] << 8 | msgs[0].buf[1];
+	if (x) {
+		x->read = n == 2;
+		x->locked = locked;
+		x->addr = msgs[0].addr;
+		x->reg = reg;
+		x->len = n == 2 ? msgs[1].len : msgs[0].len - 2u;
+		x->first = msgs[0].len > 2 ? msgs[0].buf[2] : 0;
+		x->at_us = door->now_us;
+	}
+	ret = fake_serve(door, msgs, n, reg);
+	if (locked && door->between) {
+		door->adapter.other_client = true;
+		door->between(door);
+		door->adapter.other_client = false;
+	}
+
+	return ret;
+}
+
 void fake_door_use(struct fake_door *door)
 {
 	fake_clock = door;
+	door->adapter.nr = 7;
 	door->adapter.fake = door;
 	door->adapter.xfer = fake_xfer;
 	door->client.addr = 0x31;

@@ -182,10 +182,31 @@ static void list_record(struct desc *d, unsigned int index, const struct list_sh
 		put32(rec + 4 + 4 * i, 1000 + 7 * i);
 }
 
+/* A record of a type the map header does not name, between the rows and the camera map. */
+#define STRAY_TYPE	30
+/* Its length, -1 for no such record, and where its type byte sits in the description. */
+static int stray_len = -1;
+static u32 stray_at;
+/* It comes after the camera map instead, the trailer's last record. */
+static bool stray_last;
+
+/* Its bytes read as the head of a PARAMS record longer than any description. */
+static void stray_record(struct desc *d)
+{
+	u8 *rec;
+	int i;
+
+	stray_at = d->len;
+	rec = desc_record(d, STRAY_TYPE, stray_len);
+	for (i = 0; i < stray_len; i++)
+		rec[i] = i % 3 ? 0xff : NXS_TRAILER_RECORD_PARAMS;
+}
+
 /*
  * The camera trailer: an identity, @pad bytes of a record no host reads,
  * the seven rows and @extra custom range rows after them, a LIST row of
- * @list's shape when @list is not NULL, then the camera map.
+ * @list's shape when @list is not NULL, the stray record when stray_len
+ * says so, then the camera map, and the stray record last with stray_last.
  */
 static void camera_trailer(struct desc *d, u32 pad, unsigned int extra,
 			   const struct list_shape *list)
@@ -217,7 +238,11 @@ static void camera_trailer(struct desc *d, u32 pad, unsigned int extra,
 		if (!list->first)
 			list_record(d, IMX900_ROWS + extra, list);
 	}
+	if (stray_len >= 0 && !stray_last)
+		stray_record(d);
 	camera_map(d);
+	if (stray_len >= 0 && stray_last)
+		stray_record(d);
 }
 
 static struct desc d1, d2;
@@ -313,7 +338,7 @@ static void test_probe_writes_nothing_for_one_page(void)
 
 static void test_probe_gates_the_door(void)
 {
-	begin("probe takes MAP_ID 0xC4, DOOR 2 and a MINOR at or below its own");
+	begin("probe takes MAP_ID 0xC4, DOOR 2 and a release of its MAJOR");
 	serve(0x1000, 256, 0, 0, false);
 	door.map[NXS_MAP_REG_RELEASE + 1] = 2;
 	CHECK(nxs_csi2_core_init(&core, &door.client) == 0);
@@ -321,7 +346,7 @@ static void test_probe_gates_the_door(void)
 
 	serve(0x1000, 256, 0, 0, false);
 	door.map[NXS_MAP_REG_RELEASE + 1] = 4;
-	CHECK(nxs_csi2_core_init(&core, &door.client) == -ENODEV);
+	CHECK(nxs_csi2_core_init(&core, &door.client) == 0);
 
 	serve(0x1000, 256, 0, 0, false);
 	door.map[NXS_MAP_REG_RELEASE] = 2;
@@ -342,6 +367,152 @@ static void test_probe_gates_the_door(void)
 	serve(0x1000, 256, 0, 0, false);
 	door.map[NXS_MAP_REG_PARAM_COUNT] = IMX900_ROWS + 1;
 	CHECK(nxs_csi2_core_init(&core, &door.client) == -EBADMSG);
+}
+
+/* The release the map header names: MAJOR and MINOR, from the low byte. */
+#define OWN_MAJOR	(NXS_RELEASE_VALUE & 0xff)
+#define OWN_MINOR	((NXS_RELEASE_VALUE >> 8) & 0xff)
+
+static void test_probe_takes_a_later_minor(void)
+{
+	static const u8 later[][2] = { { OWN_MINOR + 1, 0 }, { OWN_MINOR + 1, 7 }, { 0xff, 0xff } };
+	char line[64];
+	unsigned int i;
+
+	begin("probe takes a door of its MAJOR at a later MINOR and any PATCH, its description as it knows it");
+	for (i = 0; i < ARRAY_SIZE(later); i++) {
+		serve(0x1000, 256, 0, 0, false);
+		door.map[NXS_MAP_REG_RELEASE + 1] = later[i][0];
+		door.map[NXS_MAP_REG_RELEASE + 2] = later[i][1];
+		kstub_log_clear();
+		CHECK(nxs_csi2_core_init(&core, &door.client) == 0);
+		CHECK(core.read);
+		CHECK(core.release[0] == OWN_MAJOR && core.release[1] == later[i][0] &&
+		      core.release[2] == later[i][1]);
+		CHECK(core.param_count == IMX900_ROWS && core.mode_count == 4);
+		CHECK(core.param_count && !strcmp(core.rows[6].name, "line_time"));
+		snprintf(line, sizeof(line), "camera door of release %u.%u.%u at 0x31: ", OWN_MAJOR,
+			 later[i][0], later[i][1]);
+		CHECK(kstub_log_holds(line));
+		check_lock();
+	}
+}
+
+static void test_probe_refuses_another_major(void)
+{
+	static const u8 other[][2] = { { OWN_MAJOR + 1, OWN_MINOR }, { OWN_MAJOR + 1, OWN_MINOR + 1 },
+				       { 0, OWN_MINOR } };
+	char line[96];
+	unsigned int i;
+
+	begin("probe refuses a door of another MAJOR with ENODEV and names both releases");
+	for (i = 0; i < ARRAY_SIZE(other); i++) {
+		serve(0x1000, 256, 0, 0, false);
+		door.map[NXS_MAP_REG_RELEASE] = other[i][0];
+		door.map[NXS_MAP_REG_RELEASE + 1] = other[i][1];
+		kstub_log_clear();
+		CHECK(nxs_csi2_core_init(&core, &door.client) == -ENODEV);
+		CHECK(!core.read && !core.param_count);
+		snprintf(line, sizeof(line),
+			 "camera door at 0x31: release %u.%u.0 of another MAJOR, this driver of release %s reads MAJOR %u",
+			 other[i][0], other[i][1], NXS_VERSION, OWN_MAJOR);
+		CHECK(kstub_log_holds(line));
+		check_lock();
+	}
+}
+
+/* The rows and the modes the core read, field by field. */
+static struct nxs_csi2_row want_rows[IMX900_ROWS];
+static struct nxs_csi2_mode want_modes[NXS_MODE_TABLE_MAX];
+static unsigned int want_mode_count;
+
+static void keep_reading(void)
+{
+	memcpy(want_rows, core.rows, sizeof(want_rows));
+	memcpy(want_modes, core.modes, sizeof(want_modes));
+	want_mode_count = core.mode_count;
+}
+
+static void check_same_reading(void)
+{
+	unsigned int i;
+
+	CHECK(core.param_count == IMX900_ROWS && core.mode_count == want_mode_count);
+	if (core.param_count != IMX900_ROWS)
+		return;
+	for (i = 0; i < IMX900_ROWS; i++) {
+		const struct nxs_csi2_row *a = &core.rows[i];
+		const struct nxs_csi2_row *b = &want_rows[i];
+
+		CHECK(!strcmp(a->name, b->name) && a->id == b->id && a->index == b->index);
+		CHECK(a->type == b->type && a->kind == b->kind && a->flags == b->flags);
+		CHECK(a->count == b->count && a->def == b->def && a->live == b->live && a->std == b->std);
+		CHECK(!memcmp(a->values, b->values, sizeof(a->values)));
+		CHECK(!memcmp(a->range, b->range, sizeof(a->range)));
+		CHECK(!a->list && !b->list);
+	}
+	CHECK(!memcmp(core.modes, want_modes, sizeof(want_modes)));
+}
+
+static void test_probe_skips_a_record_of_a_type_it_does_not_know(void)
+{
+	u32 plain;
+
+	begin("a record of a type the core does not know, between known ones, is skipped by its own length");
+	serve(0x1000, 256, 0, 0, false);
+	plain = d1.len;
+	CHECK(nxs_csi2_core_init(&core, &door.client) == 0);
+	keep_reading();
+
+	stray_len = 37;
+	serve(0x1000, 256, 0, 0, false);
+	stray_len = -1;
+	CHECK(d1.len == plain + 3 + 37);
+	CHECK(d1.buf[stray_at] == STRAY_TYPE && d1.buf[stray_at + 3] == NXS_TRAILER_RECORD_PARAMS);
+	CHECK(nxs_csi2_core_init(&core, &door.client) == 0);
+	CHECK(core.read);
+	check_same_reading();
+	check_lock();
+}
+
+static void test_probe_refuses_a_stray_record_past_the_description(void)
+{
+	static const u32 past[] = { 1, 2, 0xffff };
+	unsigned int i;
+
+	begin("a record of a type the core does not know whose length runs past the description is a bad message");
+	for (i = 0; i < 2 * ARRAY_SIZE(past); i++) {
+		/* Last in its trailer, no record head after it stops the walk. */
+		stray_last = i >= ARRAY_SIZE(past);
+		stray_len = 37;
+		serve(0x1000, 256, 0, 0, false);
+		stray_len = -1;
+		stray_last = false;
+		CHECK(d1.buf[stray_at] == STRAY_TYPE);
+		CHECK((stray_at + 3 + 37 == d1.len) == (i >= ARRAY_SIZE(past)));
+		put16(d1.buf + stray_at + 1,
+		      min_t(u32, d1.len - (stray_at + 3) + past[i % ARRAY_SIZE(past)], 0xffff));
+		CHECK(nxs_csi2_core_init(&core, &door.client) == -EBADMSG);
+		CHECK(!core.read && !core.param_count);
+		check_lock();
+	}
+}
+
+static void test_probe_skips_a_stray_record_of_length_0_by_its_head(void)
+{
+	begin("a record of a type the core does not know and length 0 is skipped by its head, as libnxs skips it");
+	serve(0x1000, 256, 0, 0, false);
+	CHECK(nxs_csi2_core_init(&core, &door.client) == 0);
+	keep_reading();
+
+	stray_len = 0;
+	serve(0x1000, 256, 0, 0, false);
+	stray_len = -1;
+	CHECK(d1.buf[stray_at] == STRAY_TYPE && !d1.buf[stray_at + 1] && !d1.buf[stray_at + 2]);
+	CHECK(d1.buf[stray_at + 3] == NXS_TRAILER_RECORD_CAMERA_MAP);
+	CHECK(nxs_csi2_core_init(&core, &door.client) == 0);
+	check_same_reading();
+	check_lock();
 }
 
 static void test_probe_line_counts_the_modes(void)
@@ -946,6 +1117,329 @@ static void test_commit_translates_the_devices_errnos(void)
 	check_lock();
 }
 
+/* ---- a commit another committer asks for ------------------------------ */
+
+/* The STAGED cell of row 0 of a door of 256 rows whose CELLS region is at 0x1000. */
+#define ASKED_STAGED	(0x1000 + 16 * 256)
+#define ASKED_BUS	7
+
+/* The door read and in the core's list, its device of @kind. */
+static void asked_ready(u8 kind)
+{
+	serve(0x1000, 256, 0, 0, false);
+	door.map[NXS_MAP_REG_MODULE_KIND] = kind;
+	CHECK(nxs_csi2_core_init(&core, &door.client) == 0);
+	nxs_csi2_core_join(&core);
+	fake_door_clear_log(&door);
+}
+
+static struct nxs_door_commit asked_request(u16 addr, u8 count)
+{
+	struct nxs_door_commit request = {
+		.bus = ASKED_BUS,
+		.addr = addr,
+		.staged = ASKED_STAGED,
+		.count = count,
+	};
+
+	return request;
+}
+
+/* The exposure and the gain, rows 0 and 2: two staging writes. */
+static const struct nxs_door_row asked_rows[] = {
+	{ .index = 0, .value = 20000 },
+	{ .index = 2, .value = 1200 },
+};
+
+static void test_an_asked_window_holds_the_bus_from_its_first_read_to_its_verdict(void)
+{
+	struct nxs_door_commit request = asked_request(0x31, 2);
+	struct nxs_door_commit answer;
+	const struct fake_xfer *x = door.log;
+	unsigned int i;
+
+	begin("an asked window holds the bus from its first read to its verdict, in the manual's order");
+	asked_ready(NXS_MODULE_KIND_FIXED);
+	CHECK(nxs_csi2_core_door_commit(&request, asked_rows, &answer) == 0);
+	CHECK(door.log_count == 6);
+	for (i = 0; i < door.log_count; i++)
+		CHECK(x[i].locked && x[i].addr == 0x31);
+	CHECK(x[0].read && x[0].reg == NXS_MAP_REG_STATE &&
+	      x[0].len == NXS_MAP_REG_DESCRIPTOR_EPOCH + 1 - NXS_MAP_REG_STATE);
+	CHECK(!x[1].read && x[1].reg == ASKED_STAGED && x[1].len == 4);
+	CHECK(!x[2].read && x[2].reg == ASKED_STAGED + 8 && x[2].len == 4);
+	CHECK(x[3].read && x[3].reg == NXS_MAP_REG_RUN_MS && x[3].len == 2);
+	CHECK(!x[4].read && x[4].reg == NXS_MAP_REG_COMMIT && x[4].len == 1 &&
+	      x[4].first == NXS_COMMIT_APPLY);
+	CHECK(x[5].read && x[5].reg == NXS_MAP_REG_STATE);
+	/* The painted RUN_MS on the door's clock: the APPLY bound 3 ms plus 5. */
+	CHECK(answer.run_ms == 8 && x[5].at_us - x[4].at_us >= 8000 && answer.held_ms >= 8);
+	CHECK(answer.state == NXS_MAP_STATE_READY && answer.error == 0);
+	CHECK(fake_door_cell(&door, 0, 0) == 20000 && fake_door_cell(&door, 0, 2) == 1200);
+	CHECK(door.apply_count == 1 && door.commit_count == 1);
+	nxs_csi2_core_leave(&core);
+	check_lock();
+}
+
+/* Another client's read of the status, as a volatile control's or an I2C_RDWR of user space. */
+static u8 other_pointer[2] = { NXS_MAP_REG_STATE >> 8, NXS_MAP_REG_STATE & 0xff };
+static u8 other_status[NXS_MAP_REG_DESCRIPTOR_EPOCH + 1 - NXS_MAP_REG_STATE];
+static struct i2c_msg other_read[2] = {
+	{ .addr = 0x31, .len = sizeof(other_pointer), .buf = other_pointer },
+	{ .addr = 0x31, .flags = I2C_M_RD, .len = sizeof(other_status), .buf = other_status },
+};
+static unsigned int other_reads;
+
+static void other_client_reads(struct fake_door *d)
+{
+	other_reads++;
+	i2c_transfer(&d->adapter, other_read, 2);
+}
+
+static void test_a_transfer_of_another_client_never_lands_in_an_asked_window(void)
+{
+	struct nxs_door_commit request = asked_request(0x31, 2);
+	struct nxs_door_commit answer;
+	unsigned int i;
+
+	begin("another client's transfer at any gap of an asked window waits for its verdict");
+	asked_ready(NXS_MODULE_KIND_FIXED);
+	door.between = other_client_reads;
+	other_reads = 0;
+	CHECK(nxs_csi2_core_door_commit(&request, asked_rows, &answer) == 0);
+	door.between = NULL;
+	/*
+	 * One read at each of the window's six transfers: after the first
+	 * read, after each staging write, after the RUN_MS read, in the
+	 * silence after COMMIT and after the verdict.
+	 */
+	CHECK(other_reads == 6 && door.log_count == 12);
+	for (i = 0; i < 6; i++)
+		CHECK(door.log[i].locked);
+	for (i = 6; i < door.log_count; i++)
+		CHECK(!door.log[i].locked && door.log[i].read && door.log[i].reg == NXS_MAP_REG_STATE);
+	CHECK(door.apply_count == 1 && door.fault_count == 0);
+	nxs_csi2_core_leave(&core);
+	check_lock();
+}
+
+static void test_an_asked_window_runs_at_the_pods_main_door(void)
+{
+	struct nxs_door_commit request = asked_request(0x30, 1);
+	struct nxs_door_commit answer;
+	unsigned int i;
+
+	begin("an asked window at an NXS Pod's main door names the address below the client's");
+	asked_ready(NXS_MODULE_KIND_POD);
+	CHECK(nxs_csi2_core_door_commit(&request, asked_rows + 1, &answer) == 0);
+	CHECK(door.log_count == 5 && answer.state == NXS_MAP_STATE_READY);
+	for (i = 0; i < door.log_count; i++)
+		CHECK(door.log[i].locked && door.log[i].addr == 0x30);
+	CHECK(fake_door_cell(&door, 0, 2) == 1200);
+	nxs_csi2_core_leave(&core);
+	check_lock();
+
+	begin("an NXS Camera's door serves its own address alone, on its own bus");
+	asked_ready(NXS_MODULE_KIND_FIXED);
+	CHECK(nxs_csi2_core_door_commit(&request, asked_rows + 1, &answer) == -ENODEV);
+	request.addr = 0x32;
+	CHECK(nxs_csi2_core_door_commit(&request, asked_rows + 1, &answer) == -ENODEV);
+	request.addr = 0x10;
+	CHECK(nxs_csi2_core_door_commit(&request, asked_rows + 1, &answer) == -ENODEV);
+	request.addr = 0x31;
+	request.bus = ASKED_BUS + 1;
+	CHECK(nxs_csi2_core_door_commit(&request, asked_rows + 1, &answer) == -ENODEV);
+	CHECK(door.log_count == 0 && answer.state == 0);
+	nxs_csi2_core_leave(&core);
+	request.bus = ASKED_BUS;
+	CHECK(nxs_csi2_core_door_commit(&request, asked_rows + 1, &answer) == -ENODEV);
+	CHECK(door.log_count == 0);
+	check_lock();
+}
+
+static void test_an_asked_window_stages_nothing_at_a_busy_an_inert_or_a_moved_door(void)
+{
+	struct nxs_door_commit request = asked_request(0x31, 2);
+	struct nxs_door_commit answer;
+
+	begin("an asked window at a door BUSY, INERT or of another epoch reads once and writes nothing");
+	asked_ready(NXS_MODULE_KIND_FIXED);
+	door.busy_until_us = door.now_us + 100000;
+	CHECK(nxs_csi2_core_door_commit(&request, asked_rows, &answer) == -EBUSY);
+	CHECK(door.log_count == 1 && door.log[0].read && answer.state == 0);
+	door.busy_until_us = 0;
+	fake_door_clear_log(&door);
+	door.state = NXS_MAP_STATE_INERT;
+	CHECK(nxs_csi2_core_door_commit(&request, asked_rows, &answer) == -ENODATA);
+	CHECK(door.log_count == 1 && door.log[0].read && answer.state == 0);
+	door.state = NXS_MAP_STATE_READY;
+	fake_door_clear_log(&door);
+	request.epoch = 1;
+	CHECK(nxs_csi2_core_door_commit(&request, asked_rows, &answer) == -ESTALE);
+	CHECK(door.log_count == 1 && door.log[0].read && answer.state == 0);
+	CHECK(fake_door_cell(&door, 4, 0) == 0 && fake_door_cell(&door, 4, 2) == 0);
+	nxs_csi2_core_leave(&core);
+	check_lock();
+}
+
+static void test_an_asked_window_tells_a_commit_the_door_never_took(void)
+{
+	struct nxs_door_commit request = asked_request(0x31, 2);
+	struct nxs_door_commit answer;
+
+	begin("an asked window whose counts stood still ends EPROTO after COMMIT 2");
+	asked_ready(NXS_MODULE_KIND_FIXED);
+	door.drop_commit = true;
+	CHECK(nxs_csi2_core_door_commit(&request, asked_rows, &answer) == -EPROTO);
+	CHECK(door.commit_count == 2 && door.commits[0] == NXS_COMMIT_APPLY &&
+	      door.commits[1] == NXS_COMMIT_DISCARD);
+	CHECK(!door.marked[0] && !door.marked[2] && door.apply_count == 0);
+	CHECK(fake_door_cell(&door, 0, 0) == 4216 && answer.state == NXS_MAP_STATE_READY);
+	nxs_csi2_core_leave(&core);
+	check_lock();
+}
+
+static void test_an_asked_window_refuses_rows_out_of_order_and_a_staged_address_not_the_doors(void)
+{
+	static const struct nxs_door_row backwards[] = { { .index = 2 }, { .index = 0 } };
+	static const struct nxs_door_row twice[] = { { .index = 2 }, { .index = 2 } };
+	static const struct nxs_door_row reserved[] = { { .index = 2, .reserved = 1 } };
+	static const struct nxs_door_row past[] = { { .index = 256 } };
+	struct nxs_door_commit request = asked_request(0x31, 2);
+	struct nxs_door_commit answer;
+
+	begin("an asked window refuses a malformed request with EINVAL before any transfer");
+	asked_ready(NXS_MODULE_KIND_FIXED);
+	CHECK(nxs_csi2_core_door_commit(&request, backwards, &answer) == -EINVAL);
+	CHECK(nxs_csi2_core_door_commit(&request, twice, &answer) == -EINVAL);
+	request.count = 1;
+	CHECK(nxs_csi2_core_door_commit(&request, reserved, &answer) == -EINVAL);
+	CHECK(nxs_csi2_core_door_commit(&request, past, &answer) == -EINVAL);
+	request.staged = ASKED_STAGED + 4;
+	CHECK(nxs_csi2_core_door_commit(&request, asked_rows, &answer) == -EINVAL);
+	request.staged = ASKED_STAGED;
+	request.reserved[5] = 1;
+	CHECK(nxs_csi2_core_door_commit(&request, asked_rows, &answer) == -EINVAL);
+	request.reserved[5] = 0;
+	/* Byte 17, the one after the floor, is reserved too, and refused before the lookup. */
+	((u8 *)&request)[17] = 1;
+	CHECK(nxs_csi2_core_door_commit(&request, asked_rows, &answer) == -EINVAL);
+	request.bus = ASKED_BUS + 1;
+	CHECK(nxs_csi2_core_door_commit(&request, asked_rows, &answer) == -EINVAL);
+	((u8 *)&request)[17] = 0;
+	CHECK(nxs_csi2_core_door_commit(&request, asked_rows, &answer) == -ENODEV);
+	request.bus = ASKED_BUS;
+	/* The count is read before a row: 65 rows of a two-row array are never read. */
+	request.count = NXS_DOOR_ROWS_MAX + 1;
+	CHECK(nxs_csi2_core_door_commit(&request, asked_rows, &answer) == -EINVAL);
+	CHECK(door.log_count == 0 && answer.state == 0);
+	nxs_csi2_core_leave(&core);
+	check_lock();
+}
+
+static void test_the_empty_set_waits_its_floor(void)
+{
+	struct nxs_door_commit request = asked_request(0x31, 0);
+	struct nxs_door_commit answer;
+	const struct fake_xfer *x = door.log;
+
+	begin("the empty set writes COMMIT 1 and waits the floor whatever RUN_MS reads");
+	asked_ready(NXS_MODULE_KIND_FIXED);
+	request.floor_ms = 9;
+	CHECK(nxs_csi2_core_door_commit(&request, NULL, &answer) == 0);
+	CHECK(door.log_count == 4 && x[0].read && x[1].read && x[1].reg == NXS_MAP_REG_RUN_MS);
+	CHECK(!x[2].read && x[2].reg == NXS_MAP_REG_COMMIT && x[2].first == NXS_COMMIT_APPLY);
+	CHECK(x[3].read && x[3].reg == NXS_MAP_REG_STATE && x[3].at_us - x[2].at_us >= 9000);
+	CHECK(answer.run_ms == 0 && answer.state == NXS_MAP_STATE_READY && door.commit_count == 1);
+	nxs_csi2_core_leave(&core);
+	check_lock();
+}
+
+static void test_the_request_is_32_bytes_and_a_row_8(void)
+{
+	begin("the request is 32 bytes and a row 8, each field at its offset");
+	CHECK(sizeof(struct nxs_door_commit) == 32 && sizeof(struct nxs_door_row) == 8);
+	CHECK(offsetof(struct nxs_door_commit, rows) == 0);
+	CHECK(offsetof(struct nxs_door_commit, bus) == 8);
+	CHECK(offsetof(struct nxs_door_commit, addr) == 10);
+	CHECK(offsetof(struct nxs_door_commit, staged) == 12);
+	CHECK(offsetof(struct nxs_door_commit, count) == 14);
+	CHECK(offsetof(struct nxs_door_commit, epoch) == 15);
+	/* The floor is one byte, the byte after it reserved: the type is the floor's bound. */
+	CHECK(offsetof(struct nxs_door_commit, floor_ms) == 16 &&
+	      sizeof(((struct nxs_door_commit *)0)->floor_ms) == 1);
+	CHECK(offsetof(struct nxs_door_commit, run_ms) == 18);
+	CHECK(offsetof(struct nxs_door_commit, held_ms) == 20);
+	CHECK(offsetof(struct nxs_door_commit, state) == 24);
+	CHECK(offsetof(struct nxs_door_commit, error) == 25);
+	CHECK(offsetof(struct nxs_door_commit, reserved) == 26);
+	CHECK(offsetof(struct nxs_door_row, index) == 0);
+	CHECK(offsetof(struct nxs_door_row, reserved) == 2);
+	CHECK(offsetof(struct nxs_door_row, value) == 4);
+}
+
+/* NXS_DOOR_COMMIT on the node, as a program's ioctl() reaches it, native or 32-bit. */
+static long door_ioctl(bool compat, unsigned int cmd, struct nxs_door_commit *request)
+{
+	struct file file = { .f_op = kstub_misc->fops };
+	const struct file_operations *fops = kstub_misc->fops;
+
+	return compat ? fops->compat_ioctl(&file, cmd, (unsigned long)request) :
+			fops->unlocked_ioctl(&file, cmd, (unsigned long)request);
+}
+
+static void test_the_device_copies_a_request_in_and_its_answer_out(void)
+{
+	struct nxs_door_row rows[2] = { asked_rows[0], asked_rows[1] };
+	struct nxs_door_commit request = asked_request(0x31, 2);
+
+	begin("/dev/nxs-door copies a request in, runs its window and copies the answer out");
+	CHECK(kstub_module_init() == 0);
+	CHECK(kstub_misc && !strcmp(kstub_misc->name, "nxs-door") &&
+	      kstub_misc->minor == MISC_DYNAMIC_MINOR);
+	asked_ready(NXS_MODULE_KIND_FIXED);
+	request.rows = (uintptr_t)rows;
+	CHECK(door_ioctl(false, NXS_DOOR_COMMIT, &request) == 0);
+	CHECK(request.state == NXS_MAP_STATE_READY && request.run_ms == 8 && request.held_ms >= 8);
+	CHECK(request.rows == (uintptr_t)rows && request.count == 2 && request.addr == 0x31);
+	CHECK(fake_door_cell(&door, 0, 0) == 20000 && fake_door_cell(&door, 0, 2) == 1200);
+
+	begin("a 32-bit program's request takes the same path");
+	request = asked_request(0x31, 2);
+	request.rows = (uintptr_t)rows;
+	rows[1].value = 2400;
+	CHECK(door_ioctl(true, NXS_DOOR_COMMIT, &request) == 0);
+	CHECK(request.state == NXS_MAP_STATE_READY && fake_door_cell(&door, 0, 2) == 2400);
+
+	begin("a pointer the copy faults ends EFAULT with no transfer, and the count bounds the rows first");
+	fake_door_clear_log(&door);
+	request = asked_request(0x31, 2);
+	request.rows = (uintptr_t)rows;
+	kstub_user_fault = &rows[1];
+	CHECK(door_ioctl(false, NXS_DOOR_COMMIT, &request) == -EFAULT);
+	request.count = NXS_DOOR_ROWS_MAX + 1;
+	CHECK(door_ioctl(false, NXS_DOOR_COMMIT, &request) == -EINVAL);
+	kstub_user_fault = &request;
+	CHECK(door_ioctl(false, NXS_DOOR_COMMIT, &request) == -EFAULT);
+	kstub_user_fault = NULL;
+	CHECK(door_ioctl(false, NXS_DOOR_COMMIT, NULL) == -EFAULT);
+	CHECK(door_ioctl(false, NXS_DOOR_COMMIT + 1, &request) == -ENOTTY);
+	CHECK(door.log_count == 0);
+
+	begin("a request that does not copy in ends EFAULT before any lookup, with the copy out working");
+	request = asked_request(0x31, 2);
+	request.rows = (uintptr_t)rows;
+	/* The bytes from the floor on fault: the kernel's copy zeroes them, and the door's fields stand. */
+	kstub_user_fault_in = &request.floor_ms;
+	CHECK(door_ioctl(false, NXS_DOOR_COMMIT, &request) == -EFAULT);
+	kstub_user_fault_in = NULL;
+	CHECK(door.log_count == 0 && request.state == 0 && request.run_ms == 0);
+	nxs_csi2_core_leave(&core);
+	kstub_module_exit();
+	CHECK(!kstub_misc);
+	check_lock();
+}
+
 static void test_mode_run(void)
 {
 	begin("a mode run stages the MODE row and commits it alone");
@@ -1358,6 +1852,66 @@ static void test_test_pattern_menu_past_256(void)
 	kstub_ctrl_handler_free(&hdl);
 }
 
+static void test_controls_made_under_no_lock_activate_under_the_handlers(void)
+{
+	struct v4l2_ctrl_handler hdl = { };
+	struct v4l2_ctrl *ctrl;
+	unsigned int takes;
+
+	begin("the core makes its controls under no lock and activates them under the handler's");
+	serve(0x1000, 256, 0, 0, false);
+	CHECK(nxs_csi2_core_init(&core, &door.client) == 0);
+	kstub_ctrl_handler_init(&hdl);
+	takes = hdl._lock.takes;
+	kstub_unlocked_activations = 0;
+	CHECK(nxs_csi2_core_init_controls(&core, &hdl, NXS_CSI2_CID_BASE) == 0);
+	CHECK(kstub_unlocked_activations == 0);
+	/* The trigger and the line row join the handler, and the activation takes the lock once. */
+	CHECK(hdl._lock.takes - takes == 3 && !hdl._lock.holder);
+	ctrl = kstub_ctrl_find(&hdl, NXS_CSI2_CID_TRIGGER_MODE(NXS_CSI2_CID_BASE));
+	CHECK(ctrl && !(ctrl->flags & V4L2_CTRL_FLAG_INACTIVE));
+	kstub_ctrl_handler_free(&hdl);
+}
+
+static void test_a_core_control_on_no_row_yet_sets_and_reads_nothing(void)
+{
+	static const struct list_shape patterns = { NXS_PARAM_ID_TEST_PATTERN, 4, false };
+	struct v4l2_ctrl_handler hdl = { };
+	struct v4l2_ctrl *pattern;
+	struct v4l2_ctrl *trigger;
+	struct v4l2_ctrl *custom;
+	s32 val;
+
+	begin("a core control met before it stands on its row sets and reads nothing");
+	serve_list(0x1000, 256, 0, 1, &patterns);
+	CHECK(nxs_csi2_core_init(&core, &door.client) == 0);
+	CHECK(nxs_csi2_core_init_controls(&core, &hdl, NXS_CSI2_CID_BASE) == 0);
+	nxs_csi2_core_session(&core, true);
+	pattern = kstub_ctrl_find(&hdl, V4L2_CID_TEST_PATTERN);
+	trigger = kstub_ctrl_find(&hdl, NXS_CSI2_CID_TRIGGER_MODE(NXS_CSI2_CID_BASE));
+	custom = kstub_ctrl_find(&hdl, NXS_CSI2_CID_ROW(NXS_CSI2_CID_BASE, IMX900_ROWS));
+	CHECK(pattern && trigger && custom);
+	if (!pattern || !trigger || !custom)
+		return;
+	/*
+	 * As between v4l2_ctrl_new_std_menu_items() and the line that puts the
+	 * menu on its row, and between v4l2_ctrl_new_custom() and the line
+	 * where the row takes the control.
+	 */
+	pattern->priv = NULL;
+	core.rows[3].ctrl = NULL;
+	core.rows[IMX900_ROWS].ctrl = NULL;
+	fake_door_clear_log(&door);
+	CHECK(kstub_ctrl_set(pattern, 1) == 0);
+	CHECK(kstub_ctrl_set(custom, 5) == 0);
+	CHECK(kstub_ctrl_get(trigger, &val) == 0);
+	CHECK(door.log_count == 0 && !nxs_csi2_core_holds(&core));
+	trigger->priv = NULL;
+	CHECK(kstub_ctrl_get(trigger, &val) == 0);
+	CHECK(door.log_count == 0);
+	kstub_ctrl_handler_free(&hdl);
+}
+
 /* ---- the sub-device ----------------------------------------------------- */
 
 static void test_adapter_finds_the_line_by_its_id(void)
@@ -1555,6 +2109,195 @@ static void test_adapter_reads_a_door_emptied_mid_upload_under_the_held_lock(voi
 	check_lock();
 }
 
+/* ---- a door joined unread, at a request -------------------------------- */
+
+/* The mode a door declares while no NXS Pod answers at its probe: 1032x776 RAW10. */
+static const u32 declared_mode[] = { 1032, 776, 10, 2, 2376, 4 };
+
+/* An NXS Pod's camera door probed while its device does not answer: it joins unread, on its declared mode. */
+static void probe_unread(void)
+{
+	serve(0x1000, 256, 0, 0, false);
+	door.map[NXS_MAP_REG_MODULE_KIND] = NXS_MODULE_KIND_POD;
+	kstub_properties_clear();
+	kstub_property_set("aliensense,modes", declared_mode, ARRAY_SIZE(declared_mode));
+	door.silent = true;
+	CHECK(adapter_probe(&door.client) == 0);
+	CHECK(!adapter_core(&door.client)->read && !adapter_core(&door.client)->door.layout.read);
+	fake_door_clear_log(&door);
+}
+
+/* The transfers of the door's log under the held bus. */
+static unsigned int locked_transfers(unsigned int from)
+{
+	unsigned int n = 0;
+	unsigned int i;
+
+	for (i = from; i < door.log_count; i++)
+		n += door.log[i].locked;
+
+	return n;
+}
+
+static const struct nxs_door_row unread_gain[] = { { .index = 2, .value = 1200 } };
+
+static void test_a_door_joined_unread_is_read_at_the_request_that_names_it(void)
+{
+	struct nxs_door_commit request = asked_request(0x31, 1);
+	struct nxs_door_commit answer;
+
+	begin("a door joined unread whose device answers at the request is read, then its window runs");
+	probe_unread();
+	door.silent = false;
+	CHECK(nxs_csi2_core_door_commit(&request, unread_gain, &answer) == 0);
+	CHECK(adapter_core(&door.client)->read && adapter_core(&door.client)->door.layout.read);
+	CHECK(answer.state == NXS_MAP_STATE_READY && fake_door_cell(&door, 0, 2) == 1200);
+	/* The door's read first, each transfer locking the bus, then the window's five under the held bus. */
+	CHECK(door.log_count > 5 && !door.log[0].locked && locked_transfers(0) == 5);
+	CHECK(!adapter_lock(&door.client)->holder);
+	adapter_remove(&door.client);
+	kstub_properties_clear();
+	check_lock();
+}
+
+static void test_a_door_that_does_not_read_answers_the_errno_of_its_read(void)
+{
+	struct nxs_door_commit request = asked_request(0x31, 1);
+	struct nxs_door_commit answer;
+
+	begin("a door joined unread whose device does not answer returns the read's errno, and no window runs");
+	probe_unread();
+	CHECK(nxs_csi2_core_door_commit(&request, unread_gain, &answer) == -ENXIO);
+	CHECK(door.log_count > 0 && locked_transfers(0) == 0 && answer.state == 0);
+	request.addr = 0x30;
+	CHECK(nxs_csi2_core_door_commit(&request, unread_gain, &answer) == -ENXIO);
+	CHECK(locked_transfers(0) == 0 && !adapter_core(&door.client)->read);
+	CHECK(!adapter_lock(&door.client)->holder);
+	adapter_remove(&door.client);
+	kstub_properties_clear();
+	check_lock();
+}
+
+static void test_a_door_whose_read_is_dropped_is_read_again_at_the_next_request(void)
+{
+	struct nxs_door_commit request = asked_request(0x31, 1);
+	struct nxs_door_commit answer;
+	unsigned int from;
+
+	begin("a door whose read is cut after the header answers the bus errno, and the next request reads it again");
+	probe_unread();
+	door.silent = false;
+	/* The STREAM row's LIVE cell, row 4 of the LIVE array: the status read after the core's read. */
+	door.cut_read = 0x1000 + 4 * 4;
+	CHECK(nxs_csi2_core_door_commit(&request, unread_gain, &answer) == -EIO);
+	CHECK(!adapter_core(&door.client)->read && !adapter_core(&door.client)->door.layout.read);
+	CHECK(locked_transfers(0) == 0 && answer.state == 0);
+	from = door.log_count;
+	CHECK(nxs_csi2_core_door_commit(&request, unread_gain, &answer) == 0);
+	/* The door's read again, each transfer locking the bus, then the window's five under the held bus. */
+	CHECK(door.log_count > from + 5 && !door.log[from].locked && locked_transfers(from) == 5);
+	CHECK(adapter_core(&door.client)->read && adapter_core(&door.client)->param_count > 0);
+	CHECK(answer.state == NXS_MAP_STATE_READY && fake_door_cell(&door, 0, 2) == 1200);
+	CHECK(adapter_core(&door.client)->rows[2].live == 1200);
+	CHECK(!adapter_lock(&door.client)->holder);
+	adapter_remove(&door.client);
+	kstub_properties_clear();
+	check_lock();
+}
+
+static void test_a_door_the_driver_does_not_serve_never_answers_enodev(void)
+{
+	struct nxs_door_commit request = asked_request(0x31, 1);
+	struct nxs_door_commit answer;
+
+	begin("a door joined unread whose device serves another MAJOR answers EPROTONOSUPPORT, at each request");
+	probe_unread();
+	door.silent = false;
+	door.map[NXS_MAP_REG_RELEASE] = OWN_MAJOR + 1;
+	CHECK(nxs_csi2_core_door_commit(&request, unread_gain, &answer) == -EPROTONOSUPPORT);
+	CHECK(door.log_count > 0 && locked_transfers(0) == 0 && answer.state == 0);
+	CHECK(nxs_csi2_core_door_commit(&request, unread_gain, &answer) == -EPROTONOSUPPORT);
+	CHECK(locked_transfers(0) == 0 && !adapter_core(&door.client)->read);
+	CHECK(!adapter_lock(&door.client)->holder);
+	adapter_remove(&door.client);
+	kstub_properties_clear();
+	check_lock();
+}
+
+static void test_a_pods_main_door_takes_a_window_while_its_camera_door_serves_no_personality(void)
+{
+	struct nxs_door_commit request = asked_request(0x30, 1);
+	struct nxs_door_commit answer;
+	unsigned int from;
+	unsigned int i;
+
+	begin("an NXS Pod's main door takes a window while its camera door serves no personality");
+	serve(0x1000, 256, 0, 0, false);
+	door.map[NXS_MAP_REG_MODULE_KIND] = NXS_MODULE_KIND_POD;
+	door.map[NXS_MAP_REG_PERSONALITY_COUNT] = 0;
+	kstub_properties_clear();
+	kstub_property_set("aliensense,modes", declared_mode, ARRAY_SIZE(declared_mode));
+	CHECK(adapter_probe(&door.client) == 0);
+	CHECK(!adapter_core(&door.client)->read && !adapter_core(&door.client)->door.layout.read);
+	fake_door_clear_log(&door);
+	CHECK(nxs_csi2_core_door_commit(&request, unread_gain, &answer) == 0);
+	CHECK(answer.state == NXS_MAP_STATE_READY && fake_door_cell(&door, 0, 2) == 1200);
+	/* The camera door's read first, then the window's five at the main door, the bus held. */
+	CHECK(door.log_count > 5 && !door.log[0].locked && locked_transfers(0) == 5);
+	for (i = 0; i < door.log_count; i++)
+		CHECK(!door.log[i].locked || door.log[i].addr == 0x30);
+	CHECK(!adapter_core(&door.client)->read && door.apply_count == 1);
+
+	/* At the camera door's own address the read's errno stands. */
+	request.addr = 0x31;
+	from = door.log_count;
+	CHECK(nxs_csi2_core_door_commit(&request, unread_gain, &answer) == -ENOENT);
+	CHECK(door.log_count > from && locked_transfers(from) == 0 && answer.state == 0);
+	CHECK(!adapter_lock(&door.client)->holder);
+	adapter_remove(&door.client);
+	kstub_properties_clear();
+	check_lock();
+}
+
+/* Where the other thread's reread ended in the door's log, and its runs. */
+static unsigned int reread_end;
+static unsigned int rereads;
+
+/* A format ask on a door whose description moved: another thread's reread under the handler's lock. */
+static void another_thread_rereads(void)
+{
+	struct v4l2_mbus_framefmt fmt = { };
+
+	rereads++;
+	CHECK(adapter_get_fmt(&door.client, &fmt) == 0);
+	reread_end = door.log_count;
+}
+
+static void test_a_request_during_a_reread_finds_the_door_read(void)
+{
+	struct nxs_door_commit request = asked_request(0x31, 1);
+	struct nxs_door_commit answer;
+
+	begin("a request during a reread waits for the handler's lock and finds the door read");
+	adapter_serve_moved();
+	/* The reread has begun: nxs_core_init() published the door unread and holds the handler's lock. */
+	adapter_core(&door.client)->door.layout.read = false;
+	kstub_mutex_held_elsewhere(adapter_lock(&door.client), another_thread_rereads);
+	fake_door_clear_log(&door);
+	rereads = 0;
+	reread_end = 0;
+	request.epoch = door.epoch;
+	CHECK(nxs_csi2_core_door_commit(&request, unread_gain, &answer) == 0);
+	CHECK(rereads == 1 && adapter_core(&door.client)->read &&
+	      adapter_core(&door.client)->param_count == IMX900_ROWS + 2);
+	/* The reread's transfers, then the window's five: the request read nothing of its own. */
+	CHECK(reread_end > 0 && locked_transfers(0) == 5 && locked_transfers(reread_end) == 5);
+	CHECK(answer.state == NXS_MAP_STATE_READY && fake_door_cell(&door, 0, 2) == 1200);
+	kstub_mutex_held_elsewhere(NULL, NULL);
+	adapter_remove(&door.client);
+	check_lock();
+}
+
 /* ---- the passive node ---------------------------------------------------- */
 
 /* The door's first and third modes, 1032x776 RAW10 and 2064x1552 RAW12. */
@@ -1715,6 +2458,602 @@ static void test_door_controls_commit_and_raise_their_events(void)
 	      kstub_events[0].value == 900);
 	adapter_remove(&door.client);
 	check_lock();
+}
+
+/* Why a door reads no map at its probe: no device answers, or the NXS Pod serves no personality. */
+enum door_quiet {
+	DOOR_SILENT,
+	DOOR_NO_PERSONALITY,
+};
+
+static void door_quiet(enum door_quiet why, bool quiet)
+{
+	if (why == DOOR_SILENT)
+		door.silent = quiet;
+	else
+		door.map[NXS_MAP_REG_PERSONALITY_COUNT] = !quiet;
+}
+
+/*
+ * A door node that declares the door's first mode in aliensense,modes,
+ * probed while its map does not read for @why. The map reads after it.
+ */
+static void serve_quiet_probe(enum door_quiet why)
+{
+	serve(0x1000, 256, 0, 0, false);
+	kstub_properties_clear();
+	/* The first of passive_modes, the door's mode 0: six cells. */
+	kstub_property_set("aliensense,modes", passive_modes, 6);
+	door_quiet(why, true);
+	CHECK(adapter_probe(&door.client) == 0);
+	CHECK(!adapter_core(&door.client)->read);
+	CHECK(!adapter_ctrl(&door.client, V4L2_CID_EXPOSURE));
+	/* HBLANK, PIXEL_RATE and LINK_FREQ. */
+	CHECK(adapter_ctrl_count(&door.client) == 3);
+	door_quiet(why, false);
+	fake_door_clear_log(&door);
+}
+
+/*
+ * The door's row controls stand, each on its row and in its cluster, with
+ * the lock released: the exposure takes a subscription, and a set commits.
+ */
+static void check_door_row_ctrls(void)
+{
+	struct nxs_csi2_core *c = adapter_core(&door.client);
+	struct v4l2_ctrl *exposure = adapter_ctrl(&door.client, V4L2_CID_EXPOSURE);
+	struct v4l2_ctrl *gain = adapter_ctrl(&door.client, V4L2_CID_ANALOGUE_GAIN);
+
+	CHECK(!adapter_lock(&door.client)->holder);
+	CHECK(c->read && c->param_count == IMX900_ROWS);
+	if (!c->read || c->param_count != IMX900_ROWS)
+		return;
+	CHECK(adapter_ctrl_count(&door.client) == 8);
+	CHECK(exposure && exposure->priv == &c->rows[0] && c->rows[0].ctrl == exposure);
+	CHECK(gain && gain->priv == &c->rows[2] && c->rows[2].ctrl == gain);
+	CHECK(exposure && exposure->ncontrols == 2 && exposure->cluster[1] == gain);
+	CHECK(c->rows[1].ctrl && c->rows[1].ctrl == adapter_ctrl(&door.client, V4L2_CID_VBLANK));
+	CHECK(c->rows[3].ctrl && c->rows[3].ctrl ==
+	      adapter_ctrl(&door.client, NXS_CSI2_CID_TRIGGER_MODE(NXS_CSI2_CID_BASE)));
+	CHECK(c->rows[6].ctrl && c->rows[6].ctrl ==
+	      adapter_ctrl(&door.client, NXS_CSI2_CID_ROW(NXS_CSI2_CID_BASE, 6)));
+	CHECK(exposure && !(exposure->flags & V4L2_CTRL_FLAG_INACTIVE));
+	CHECK(adapter_subscribe(&door.client, V4L2_CID_EXPOSURE, true) == 0);
+	fake_door_clear_log(&door);
+	kstub_events_clear();
+	/* 900 lines of 4902 ns, 4412 us. */
+	CHECK(adapter_set_ctrl(&door.client, V4L2_CID_EXPOSURE, 900) == 0);
+	CHECK(door.commit_count == 1 && fake_door_cell(&door, 0, 0) == 4412);
+	CHECK(kstub_event_count == 1 && kstub_events[0].id == V4L2_CID_EXPOSURE);
+}
+
+static void test_door_quiet_at_probe_makes_its_row_controls_at_the_open(void)
+{
+	static const enum door_quiet whys[] = { DOOR_SILENT, DOOR_NO_PERSONALITY };
+	unsigned int i;
+
+	begin("a door unread at probe makes its row controls at the first open that reads it");
+	for (i = 0; i < ARRAY_SIZE(whys); i++) {
+		serve_quiet_probe(whys[i]);
+		CHECK(adapter_open(&door.client) == 0);
+		check_door_row_ctrls();
+		/* A second open makes none. */
+		CHECK(adapter_open(&door.client) == 0);
+		CHECK(adapter_ctrl_count(&door.client) == 8);
+		adapter_remove(&door.client);
+		check_lock();
+	}
+	kstub_properties_clear();
+}
+
+static void test_door_read_at_a_format_ask_makes_its_row_controls_at_the_open(void)
+{
+	struct v4l2_mbus_framefmt fmt = { };
+
+	begin("a format ask reads the map under the state lock, the next open makes the controls");
+	serve_quiet_probe(DOOR_SILENT);
+	CHECK(adapter_get_fmt(&door.client, &fmt) == 0);
+	CHECK(fmt.width == 1032 && fmt.height == 776);
+	CHECK(adapter_core(&door.client)->read && !adapter_ctrl(&door.client, V4L2_CID_EXPOSURE));
+	CHECK(adapter_open(&door.client) == 0);
+	check_door_row_ctrls();
+	adapter_remove(&door.client);
+	check_lock();
+	kstub_properties_clear();
+}
+
+static void test_door_quiet_at_probe_makes_its_row_controls_at_the_stream_start(void)
+{
+	begin("a door unread at probe makes its row controls at the stream start that reads it");
+	serve_quiet_probe(DOOR_SILENT);
+	CHECK(adapter_s_stream(&door.client, true) == 0);
+	CHECK(adapter_streaming(&door.client) && fake_door_cell(&door, 0, 4) == 1);
+	check_door_row_ctrls();
+	CHECK(adapter_s_stream(&door.client, false) == 0);
+	adapter_remove(&door.client);
+	check_lock();
+	kstub_properties_clear();
+}
+
+/* What a client met while the build made custom_0's control, the last of the door's rows. */
+static struct {
+	bool met;
+	int fmt;
+	struct v4l2_mbus_framefmt format;
+	int exposure;
+	int custom;
+	unsigned int commits;
+	unsigned int rows;
+} build_met;
+
+/*
+ * Another client, at custom_0's creation: the NXS Pod takes another
+ * personality of three more rows, and the client asks the format, sets
+ * the exposure the build made and sets custom_0.
+ */
+static void build_meets_a_client(struct v4l2_ctrl *ctrl)
+{
+	if (build_met.met || ctrl->id != NXS_CSI2_CID_ROW(NXS_CSI2_CID_BASE, IMX900_ROWS))
+		return;
+	build_met.met = true;
+	memset(&d2, 0, sizeof(d2));
+	camera_trailer(&d2, 0, 3, NULL);
+	serve_next(&d2, IMX900_ROWS + 3);
+	fake_door_clear_log(&door);
+	build_met.fmt = adapter_get_fmt(&door.client, &build_met.format);
+	build_met.exposure = adapter_set_ctrl(&door.client, V4L2_CID_EXPOSURE, 900);
+	build_met.custom = kstub_ctrl_set(ctrl, 7);
+	build_met.commits = door.commit_count;
+	build_met.rows = adapter_core(&door.client)->param_count;
+}
+
+static void test_door_build_holds_the_rows_still_for_another_client(void)
+{
+	struct v4l2_mbus_framefmt fmt = { };
+	struct nxs_csi2_core *c;
+	struct v4l2_ctrl *exposure;
+
+	begin("a format ask and a set that meet the build read no door and commit nothing");
+	serve(0x1000, 256, 0, 1, false);
+	kstub_properties_clear();
+	kstub_property_set("aliensense,modes", passive_modes, 6);
+	door.silent = true;
+	CHECK(adapter_probe(&door.client) == 0);
+	door.silent = false;
+	memset(&build_met, 0, sizeof(build_met));
+	kstub_ctrl_added = build_meets_a_client;
+	CHECK(adapter_open(&door.client) == 0);
+	kstub_ctrl_added = NULL;
+	CHECK(build_met.met && build_met.fmt == 0);
+	CHECK(build_met.format.width == 1032 && build_met.format.height == 776);
+	CHECK(build_met.exposure == 0 && build_met.custom == 0 && build_met.commits == 0);
+	CHECK(build_met.rows == IMX900_ROWS + 1);
+	c = adapter_core(&door.client);
+	exposure = adapter_ctrl(&door.client, V4L2_CID_EXPOSURE);
+	CHECK(exposure && exposure->priv == &c->rows[0] && c->rows[0].ctrl == exposure);
+
+	/* The next ask reads the door again, and the controls follow its rows. */
+	CHECK(adapter_get_fmt(&door.client, &fmt) == 0);
+	CHECK(c->param_count == IMX900_ROWS + 3 && exposure && exposure->priv == &c->rows[0]);
+	fake_door_clear_log(&door);
+	CHECK(adapter_set_ctrl(&door.client, V4L2_CID_EXPOSURE, 800) == 0);
+	CHECK(door.commit_count == 1);
+	adapter_remove(&door.client);
+	check_lock();
+	kstub_properties_clear();
+}
+
+/* What an asked window met while the build made custom_0's control. */
+static struct {
+	bool met;
+	int err;
+	struct nxs_door_commit answer;
+	unsigned int xfers;
+} build_asked;
+
+/*
+ * Another committer, at custom_0's creation: a READY window at the door's
+ * own address moves the gain row while the build makes the row controls.
+ */
+static void build_meets_an_asked_window(struct v4l2_ctrl *ctrl)
+{
+	static const struct nxs_door_row gain[] = { { .index = 2, .value = 1200 } };
+	struct nxs_door_commit request = asked_request(0x31, 1);
+	unsigned int before;
+
+	if (build_asked.met || ctrl->id != NXS_CSI2_CID_ROW(NXS_CSI2_CID_BASE, IMX900_ROWS))
+		return;
+	build_asked.met = true;
+	before = door.log_count;
+	build_asked.err = nxs_csi2_core_door_commit(&request, gain, &build_asked.answer);
+	build_asked.xfers = door.log_count - before;
+}
+
+static void test_an_asked_window_during_the_row_controls_build_reads_no_row(void)
+{
+	struct v4l2_ctrl *gain;
+	s32 val = -1;
+
+	begin("a READY asked window while the build makes the row controls reads no row");
+	serve(0x1000, 256, 0, 1, false);
+	kstub_properties_clear();
+	kstub_property_set("aliensense,modes", passive_modes, 6);
+	door.silent = true;
+	CHECK(adapter_probe(&door.client) == 0);
+	door.silent = false;
+	memset(&build_asked, 0, sizeof(build_asked));
+	kstub_ctrl_added = build_meets_an_asked_window;
+	CHECK(adapter_open(&door.client) == 0);
+	kstub_ctrl_added = NULL;
+	CHECK(build_asked.met && build_asked.err == 0);
+	CHECK(build_asked.answer.state == NXS_MAP_STATE_READY);
+	CHECK(fake_door_cell(&door, 0, 2) == 1200);
+	/* The window's five transfers, its first read to its verdict, and no row read after. */
+	CHECK(build_asked.xfers == 5);
+	CHECK(!adapter_lock(&door.client)->holder);
+
+	/* The stream start reads the rows, and the gain control follows the window's value. */
+	CHECK(adapter_s_stream(&door.client, true) == 0);
+	gain = adapter_ctrl(&door.client, V4L2_CID_ANALOGUE_GAIN);
+	CHECK(gain && gain->priv == &adapter_core(&door.client)->rows[2]);
+	CHECK(adapter_get_ctrl(&door.client, V4L2_CID_ANALOGUE_GAIN, &val) == 0 && val == 1200);
+	CHECK(adapter_s_stream(&door.client, false) == 0);
+	adapter_remove(&door.client);
+	check_lock();
+	kstub_properties_clear();
+}
+
+static void test_door_silent_at_the_open_makes_its_row_controls_at_the_next(void)
+{
+	begin("an open while no NXS Pod answers makes no control, the open after it does");
+	serve_quiet_probe(DOOR_SILENT);
+	door.silent = true;
+	CHECK(adapter_open(&door.client) == 0);
+	CHECK(!adapter_core(&door.client)->read && adapter_ctrl_count(&door.client) == 3);
+	door.silent = false;
+	CHECK(adapter_open(&door.client) == 0);
+	check_door_row_ctrls();
+	adapter_remove(&door.client);
+	check_lock();
+	kstub_properties_clear();
+}
+
+/* The reads the door logged in its CELLS region: a row's LIVE, MIN, MAX or STEP. */
+static unsigned int cell_reads(void)
+{
+	unsigned int n = 0;
+	unsigned int i;
+
+	for (i = 0; i < door.log_count; i++)
+		if (door.log[i].read && door.log[i].reg >= door.cells &&
+		    door.log[i].reg < door.window)
+			n++;
+
+	return n;
+}
+
+static void test_a_window_at_a_moved_epoch_reads_no_row_again(void)
+{
+	static const struct nxs_door_row gain[] = { { .index = 2, .value = 1200 } };
+	struct nxs_door_commit request = asked_request(0x31, 1);
+	struct nxs_door_commit answer;
+	s32 val = -1;
+
+	begin("a READY window at an epoch the driver did not read raises no value event and reads no row");
+	serve(0x1000, 256, 0, 0, false);
+	door.map[NXS_MAP_REG_MODULE_KIND] = NXS_MODULE_KIND_POD;
+	CHECK(adapter_probe(&door.client) == 0);
+	CHECK(adapter_subscribe(&door.client, V4L2_CID_ANALOGUE_GAIN, true) == 0);
+	/* Another description moved the epoch: the asker read it, the driver did not. */
+	door.epoch++;
+	request.epoch = door.epoch;
+	fake_door_clear_log(&door);
+	kstub_events_clear();
+	CHECK(nxs_csi2_core_door_commit(&request, gain, &answer) == 0);
+	CHECK(answer.state == NXS_MAP_STATE_READY && fake_door_cell(&door, 0, 2) == 1200);
+	CHECK(kstub_event_count == 0 && cell_reads() == 0);
+	CHECK(adapter_get_ctrl(&door.client, V4L2_CID_ANALOGUE_GAIN, &val) == 0 && val == 0);
+	CHECK(!adapter_lock(&door.client)->holder);
+	adapter_remove(&door.client);
+	check_lock();
+}
+
+/* What the stream's stop met, another thread blocked on the bus at an asked window's COMMIT. */
+static struct {
+	bool armed;
+	bool ran;
+	int err;
+	unsigned int from;
+} window_stop;
+
+static void stop_after_the_window(struct i2c_adapter *adap)
+{
+	window_stop.ran = true;
+	window_stop.from = door.log_count;
+	window_stop.err = adapter_s_stream(&door.client, false);
+}
+
+/* At the asked window's COMMIT, the stream's stop takes the bus lock and waits for the release. */
+static void stop_arrives_at_commit(struct fake_door *d)
+{
+	const struct fake_xfer *x = &d->log[d->log_count - 1];
+
+	if (window_stop.armed || x->read || x->reg != NXS_MAP_REG_COMMIT)
+		return;
+	window_stop.armed = true;
+	d->adapter.released = stop_after_the_window;
+}
+
+static void test_a_stop_that_arrives_in_an_asked_window_gates_after_it(void)
+{
+	static const struct nxs_door_row stream_off[] = { { .index = 4, .value = 0 } };
+	struct nxs_door_commit request = asked_request(0x31, 1);
+	struct nxs_door_commit answer;
+	const struct fake_xfer *first;
+	unsigned int applied;
+
+	begin("a stream stop that arrives at an asked window's COMMIT gates after its verdict");
+	serve(0x1000, 256, 0, 0, false);
+	door.map[NXS_MAP_REG_MODULE_KIND] = NXS_MODULE_KIND_POD;
+	CHECK(adapter_probe(&door.client) == 0);
+	CHECK(adapter_s_stream(&door.client, true) == 0 && fake_door_cell(&door, 0, 4) == 1);
+	memset(&window_stop, 0, sizeof(window_stop));
+	applied = door.apply_count;
+	fake_door_clear_log(&door);
+	door.between = stop_arrives_at_commit;
+	CHECK(nxs_csi2_core_door_commit(&request, stream_off, &answer) == 0);
+	door.between = NULL;
+	CHECK(answer.state == NXS_MAP_STATE_READY);
+	/* The window's five transfers, its verdict read last, then the stop's own window. */
+	CHECK(window_stop.armed && window_stop.ran && window_stop.from == 5);
+	CHECK(door.log[4].read && door.log[4].reg == NXS_MAP_REG_STATE);
+	first = &door.log[window_stop.from];
+	CHECK(door.log_count > window_stop.from && first->read && first->reg == NXS_MAP_REG_STATE);
+	/* The stop read a terminal state and its gate committed: no EBUSY, no FAULT. */
+	CHECK(window_stop.err == 0 && !adapter_streaming(&door.client));
+	CHECK(fake_door_cell(&door, 0, 4) == 0 && door.fault_count == 0 &&
+	      door.apply_count == applied + 2);
+	CHECK(!adapter_lock(&door.client)->holder);
+	adapter_remove(&door.client);
+	check_lock();
+}
+
+static void test_a_gain_another_committer_committed_reads_at_the_nodes_control(void)
+{
+	static const struct nxs_door_row gain[] = { { .index = 2, .value = 1200 } };
+	static const struct nxs_door_row main_row[] = { { .index = 2, .value = 2400 } };
+	struct nxs_door_commit request = asked_request(0x31, 1);
+	struct nxs_door_commit answer;
+	s32 val = -1;
+
+	begin("a gain another committer committed at the door reads at the node's control, with one value event");
+	serve(0x1000, 256, 0, 0, false);
+	door.map[NXS_MAP_REG_MODULE_KIND] = NXS_MODULE_KIND_POD;
+	CHECK(adapter_probe(&door.client) == 0);
+	CHECK(adapter_subscribe(&door.client, V4L2_CID_ANALOGUE_GAIN, true) == 0);
+	kstub_events_clear();
+	CHECK(nxs_csi2_core_door_commit(&request, gain, &answer) == 0);
+	CHECK(answer.state == NXS_MAP_STATE_READY && fake_door_cell(&door, 0, 2) == 1200);
+	CHECK(adapter_get_ctrl(&door.client, V4L2_CID_ANALOGUE_GAIN, &val) == 0 && val == 1200);
+	CHECK(kstub_event_count == 1 && kstub_events[0].id == V4L2_CID_ANALOGUE_GAIN &&
+	      (kstub_events[0].changes & V4L2_EVENT_CTRL_CH_VALUE) && kstub_events[0].value == 1200);
+	CHECK(!adapter_lock(&door.client)->holder);
+
+	begin("a window at the NXS Pod's main door raises no event at the camera door's controls");
+	kstub_events_clear();
+	request.addr = 0x30;
+	CHECK(nxs_csi2_core_door_commit(&request, main_row, &answer) == 0);
+	CHECK(answer.state == NXS_MAP_STATE_READY && fake_door_cell(&door, 0, 2) == 2400);
+	CHECK(adapter_get_ctrl(&door.client, V4L2_CID_ANALOGUE_GAIN, &val) == 0 && val == 1200);
+	CHECK(kstub_event_count == 0);
+	adapter_remove(&door.client);
+	request.addr = 0x31;
+	CHECK(nxs_csi2_core_door_commit(&request, gain, &answer) == -ENODEV);
+	check_lock();
+}
+
+/* ---- a row's value in effect, for an adapter whose framework owns the row -- */
+
+#define GAIN_IN_EFFECT	NXS_CSI2_CID_GAIN_IN_EFFECT(NXS_CSI2_CID_BASE)
+
+/* The handler of an adapter whose framework owns the gain, and that framework's gain control. */
+static struct v4l2_ctrl_handler effect_hdl;
+static struct v4l2_ctrl *stack_gain;
+
+/* The adapter's call after another committer's window: the refresh under the handler's lock. */
+static void effect_rows_moved(struct nxs_csi2_core *c)
+{
+	mutex_lock(effect_hdl.lock);
+	CHECK(nxs_csi2_core_refresh(c) == 0);
+	mutex_unlock(effect_hdl.lock);
+}
+
+/*
+ * An NXS Pod's camera door read and joined, the gain's LIVE at 600, and the
+ * core's controls on the handler of an adapter that names @in_effect, beside
+ * the framework's own gain control at 0.
+ */
+static void effect_ready(u32 in_effect)
+{
+	serve(0x1000, 256, 0, 0, false);
+	door.map[NXS_MAP_REG_MODULE_KIND] = NXS_MODULE_KIND_POD;
+	fake_door_row(&door, 2, NXS_PARAM_KIND_APPLY, 600, 0, 48000, 100);
+	core.in_effect = in_effect;
+	core.rows_moved = effect_rows_moved;
+	CHECK(nxs_csi2_core_init(&core, &door.client) == 0);
+	memset(&effect_hdl, 0, sizeof(effect_hdl));
+	stack_gain = v4l2_ctrl_new_std(&effect_hdl, NULL, V4L2_CID_ANALOGUE_GAIN, 0, 48000, 100, 0);
+	CHECK(nxs_csi2_core_init_controls(&core, &effect_hdl, NXS_CSI2_CID_BASE) == 0);
+	nxs_csi2_core_join(&core);
+	fake_door_clear_log(&door);
+}
+
+static void effect_done(void)
+{
+	nxs_csi2_core_leave(&core);
+	kstub_ctrl_handler_free(&effect_hdl);
+	stack_gain = NULL;
+	check_lock();
+}
+
+static void test_an_adapter_that_names_the_gain_row_holds_its_value_in_effect(void)
+{
+	struct nxs_door_commit request = asked_request(0x31, 1);
+	struct nxs_door_commit answer;
+	struct v4l2_ctrl *ctrl;
+	s32 val = -1;
+
+	begin("an adapter that names the gain row gets a read-only control of its own at the row's LIVE");
+	effect_ready(BIT(NXS_CSI2_EFFECT_GAIN));
+	ctrl = kstub_ctrl_find(&effect_hdl, GAIN_IN_EFFECT);
+	CHECK(ctrl && !strcmp(ctrl->name, "Gain In Effect") &&
+	      ctrl->type == V4L2_CTRL_TYPE_INTEGER);
+	CHECK(ctrl && (ctrl->flags & V4L2_CTRL_FLAG_READ_ONLY) &&
+	      !(ctrl->flags & (V4L2_CTRL_FLAG_VOLATILE | V4L2_CTRL_FLAG_INACTIVE)));
+	/* The row's bounds with a step of 1: a value in effect is not rounded to the row's step. */
+	CHECK(ctrl && ctrl->minimum == 0 && ctrl->maximum == 48000 && ctrl->step == 1);
+	CHECK(ctrl && ctrl->cur.val == 600);
+
+	begin("an asked window that commits another gain and ends READY: the control reads it, with one value event");
+	if (ctrl)
+		ctrl->subscribed = true;
+	stack_gain->subscribed = true;
+	kstub_events_clear();
+	CHECK(nxs_csi2_core_door_commit(&request, unread_gain, &answer) == 0);
+	CHECK(answer.state == NXS_MAP_STATE_READY && fake_door_cell(&door, 0, 2) == 1200);
+	CHECK(kstub_event_count == 1 && kstub_events[0].id == GAIN_IN_EFFECT &&
+	      kstub_events[0].changes == V4L2_EVENT_CTRL_CH_VALUE && kstub_events[0].value == 1200);
+	/* The read is the control's copy: no transfer. */
+	fake_door_clear_log(&door);
+	CHECK(ctrl && kstub_ctrl_get(ctrl, &val) == 0 && val == 1200 && door.log_count == 0);
+	/* The framework's gain is the stack's: nothing writes it. */
+	CHECK(stack_gain->cur.val == 0 && !(stack_gain->flags & V4L2_CTRL_FLAG_INACTIVE));
+	CHECK(!effect_hdl.lock->holder);
+
+	begin("a set of the gain in effect from user space is refused, and nothing is transferred");
+	kstub_events_clear();
+	CHECK(ctrl && kstub_ctrl_set(ctrl, 2400) == -EACCES);
+	CHECK(ctrl && ctrl->cur.val == 1200 && door.log_count == 0 && kstub_event_count == 0);
+	effect_done();
+}
+
+/* The ids of the controls on effect_hdl, oldest first, into @ids. */
+static unsigned int effect_ids(u32 *ids, unsigned int max)
+{
+	const struct v4l2_ctrl *ctrl;
+	unsigned int n = kstub_ctrl_count(&effect_hdl);
+	unsigned int i = n;
+
+	for (ctrl = effect_hdl.ctrls; ctrl && i; ctrl = ctrl->next)
+		if (--i < max)
+			ids[i] = ctrl->id;
+
+	return n;
+}
+
+static void test_an_adapter_that_names_no_row_gets_the_base_controls(void)
+{
+	/* The framework's gain, then the core's: the trigger and the line row, as before. */
+	static const u32 base[] = {
+		V4L2_CID_ANALOGUE_GAIN, NXS_CSI2_CID_TRIGGER_MODE(NXS_CSI2_CID_BASE),
+		NXS_CSI2_CID_ROW(NXS_CSI2_CID_BASE, 6),
+	};
+	struct nxs_door_commit request = asked_request(0x31, 1);
+	struct nxs_door_commit answer;
+	u32 ids[8];
+
+	begin("an adapter that names no row gets no control of a value in effect, and the base's list");
+	effect_ready(0);
+	CHECK(effect_ids(ids, ARRAY_SIZE(ids)) == ARRAY_SIZE(base) &&
+	      !memcmp(ids, base, sizeof(base)));
+	CHECK(!kstub_ctrl_find(&effect_hdl, GAIN_IN_EFFECT));
+	kstub_events_clear();
+	CHECK(nxs_csi2_core_door_commit(&request, unread_gain, &answer) == 0);
+	CHECK(answer.state == NXS_MAP_STATE_READY && kstub_event_count == 0);
+	effect_done();
+
+	begin("the gain row named, the list is the base's and the gain in effect after it");
+	effect_ready(BIT(NXS_CSI2_EFFECT_GAIN));
+	CHECK(effect_ids(ids, ARRAY_SIZE(ids)) == ARRAY_SIZE(base) + 1 &&
+	      !memcmp(ids, base, sizeof(base)) && ids[ARRAY_SIZE(base)] == GAIN_IN_EFFECT);
+	effect_done();
+}
+
+static void test_the_adapters_own_commit_sets_the_gain_in_effect(void)
+{
+	struct v4l2_ctrl *ctrl;
+	s32 val = -1;
+
+	begin("the adapter's own commit of the gain sets the gain in effect, with one value event and no transfer");
+	effect_ready(BIT(NXS_CSI2_EFFECT_GAIN));
+	ctrl = kstub_ctrl_find(&effect_hdl, GAIN_IN_EFFECT);
+	if (ctrl)
+		ctrl->subscribed = true;
+	kstub_events_clear();
+	mutex_lock(effect_hdl.lock);
+	nxs_csi2_core_set_in_effect(&core, 2, 1800);
+	mutex_unlock(effect_hdl.lock);
+	CHECK(ctrl && kstub_ctrl_get(ctrl, &val) == 0 && val == 1800);
+	CHECK(kstub_event_count == 1 && kstub_events[0].id == GAIN_IN_EFFECT &&
+	      kstub_events[0].changes == V4L2_EVENT_CTRL_CH_VALUE && kstub_events[0].value == 1800);
+	CHECK(door.log_count == 0 && stack_gain->cur.val == 0);
+
+	begin("a row no control in effect holds, or past the door's rows, sets nothing");
+	kstub_events_clear();
+	mutex_lock(effect_hdl.lock);
+	nxs_csi2_core_set_in_effect(&core, 0, 20000);
+	nxs_csi2_core_set_in_effect(&core, core.param_count, 20000);
+	mutex_unlock(effect_hdl.lock);
+	CHECK(ctrl && ctrl->cur.val == 1800 && kstub_event_count == 0 && door.log_count == 0);
+	effect_done();
+}
+
+static void test_the_gain_in_effect_reads_a_live_off_the_rows_step(void)
+{
+	static const struct nxs_door_row gain[] = { { .index = 2, .value = 1250 } };
+	struct nxs_door_commit request = asked_request(0x31, 1);
+	struct nxs_door_commit answer;
+	struct v4l2_ctrl *ctrl;
+	s32 val = -1;
+
+	begin("a LIVE of 1250 on a gain row of step 100 reads 1250 at the gain in effect");
+	effect_ready(BIT(NXS_CSI2_EFFECT_GAIN));
+	ctrl = kstub_ctrl_find(&effect_hdl, GAIN_IN_EFFECT);
+	CHECK(nxs_csi2_core_door_commit(&request, gain, &answer) == 0);
+	CHECK(answer.state == NXS_MAP_STATE_READY && fake_door_cell(&door, 0, 2) == 1250);
+	CHECK(ctrl && kstub_ctrl_get(ctrl, &val) == 0 && val == 1250);
+	CHECK(ctrl && ctrl->step == 1);
+	effect_done();
+}
+
+static void test_the_gain_in_effect_follows_its_rows_range_and_activation(void)
+{
+	static const struct nxs_door_row gain[] = { { .index = 2, .value = 52000 } };
+	struct nxs_door_commit request = asked_request(0x31, 1);
+	struct nxs_door_commit answer;
+	struct v4l2_ctrl *ctrl;
+
+	begin("the gain row's range moves at the door and an asked window ends READY: the gain in effect follows");
+	effect_ready(BIT(NXS_CSI2_EFFECT_GAIN));
+	ctrl = kstub_ctrl_find(&effect_hdl, GAIN_IN_EFFECT);
+	/* The door's next range holds the value the window commits; the range before does not. */
+	fake_door_row(&door, 2, NXS_PARAM_KIND_APPLY, 600, 1000, 60000, 100);
+	CHECK(nxs_csi2_core_door_commit(&request, gain, &answer) == 0);
+	CHECK(answer.state == NXS_MAP_STATE_READY);
+	CHECK(ctrl && ctrl->minimum == 1000 && ctrl->maximum == 60000);
+	CHECK(ctrl && ctrl->step == 1);
+	CHECK(ctrl && ctrl->cur.val == 52000 && !(ctrl->flags & V4L2_CTRL_FLAG_INACTIVE));
+
+	begin("a door read again with no gain row leaves the gain in effect inactive");
+	memset(&d2, 0, sizeof(d2));
+	camera_trailer(&d2, 0, 0, NULL);
+	put16(d2.buf + ROWS_AT + 2 * NXS_ROW_SIZE + NXS_ROW_FIELD_ID, NXS_PARAM_ID_CUSTOM);
+	serve_next(&d2, IMX900_ROWS);
+	CHECK(nxs_csi2_core_reread(&core) == 0);
+	CHECK(nxs_csi2_core_row(&core, NXS_PARAM_ID_GAIN_MDB) < 0);
+	effect_rows_moved(&core);
+	CHECK(ctrl && (ctrl->flags & V4L2_CTRL_FLAG_INACTIVE));
+	effect_done();
 }
 
 /*
@@ -2681,6 +4020,11 @@ int main(int argc, char **argv)
 	test_probe_reads_the_header_and_the_description();
 	test_probe_writes_nothing_for_one_page();
 	test_probe_gates_the_door();
+	test_probe_takes_a_later_minor();
+	test_probe_refuses_another_major();
+	test_probe_skips_a_record_of_a_type_it_does_not_know();
+	test_probe_refuses_a_stray_record_past_the_description();
+	test_probe_skips_a_stray_record_of_length_0_by_its_head();
 	test_probe_line_counts_the_modes();
 	test_modes_take_their_depth_from_the_data_type();
 	test_a_yuv_mode_is_left_out();
@@ -2712,6 +4056,15 @@ int main(int argc, char **argv)
 	test_commit_discards_a_cut_run_ms_read();
 	test_commit_held_commits_the_trigger_first();
 	test_commit_translates_the_devices_errnos();
+	test_an_asked_window_holds_the_bus_from_its_first_read_to_its_verdict();
+	test_a_transfer_of_another_client_never_lands_in_an_asked_window();
+	test_an_asked_window_runs_at_the_pods_main_door();
+	test_an_asked_window_stages_nothing_at_a_busy_an_inert_or_a_moved_door();
+	test_an_asked_window_tells_a_commit_the_door_never_took();
+	test_an_asked_window_refuses_rows_out_of_order_and_a_staged_address_not_the_doors();
+	test_the_empty_set_waits_its_floor();
+	test_the_request_is_32_bytes_and_a_row_8();
+	test_the_device_copies_a_request_in_and_its_answer_out();
 	test_mode_run();
 	test_mode_run_while_streaming();
 	test_status_reads_the_stream_and_the_mode_in_the_rows();
@@ -2726,16 +4079,38 @@ int main(int argc, char **argv)
 	test_controls_leave_their_rows_without_memory();
 	test_reread_takes_the_handlers_lock_itself();
 	test_test_pattern_menu_past_256();
+	test_controls_made_under_no_lock_activate_under_the_handlers();
+	test_a_core_control_on_no_row_yet_sets_and_reads_nothing();
 	test_adapter_finds_the_line_by_its_id();
 	test_adapter_flips_follow_a_reread();
 	test_adapter_get_fmt_rereads_under_the_held_lock();
 	test_adapter_set_fmt_rereads_under_the_held_lock();
 	test_adapter_stream_on_rereads_under_its_lock();
 	test_adapter_reads_a_door_emptied_mid_upload_under_the_held_lock();
+	test_a_door_joined_unread_is_read_at_the_request_that_names_it();
+	test_a_door_that_does_not_read_answers_the_errno_of_its_read();
+	test_a_door_whose_read_is_dropped_is_read_again_at_the_next_request();
+	test_a_door_the_driver_does_not_serve_never_answers_enodev();
+	test_a_pods_main_door_takes_a_window_while_its_camera_door_serves_no_personality();
+	test_a_request_during_a_reread_finds_the_door_read();
 	test_passive_rows_take_a_doors_controls();
 	test_passive_set_transfers_nothing_and_raises_one_event();
 	test_passive_without_rows_offers_the_line_and_the_bus();
 	test_door_controls_commit_and_raise_their_events();
+	test_door_quiet_at_probe_makes_its_row_controls_at_the_open();
+	test_door_read_at_a_format_ask_makes_its_row_controls_at_the_open();
+	test_door_quiet_at_probe_makes_its_row_controls_at_the_stream_start();
+	test_door_silent_at_the_open_makes_its_row_controls_at_the_next();
+	test_door_build_holds_the_rows_still_for_another_client();
+	test_an_asked_window_during_the_row_controls_build_reads_no_row();
+	test_a_window_at_a_moved_epoch_reads_no_row_again();
+	test_a_gain_another_committer_committed_reads_at_the_nodes_control();
+	test_a_stop_that_arrives_in_an_asked_window_gates_after_it();
+	test_an_adapter_that_names_the_gain_row_holds_its_value_in_effect();
+	test_an_adapter_that_names_no_row_gets_the_base_controls();
+	test_the_adapters_own_commit_sets_the_gain_in_effect();
+	test_the_gain_in_effect_reads_a_live_off_the_rows_step();
+	test_the_gain_in_effect_follows_its_rows_range_and_activation();
 	test_passive_format_set_selects_its_mode_and_its_rows();
 	test_passive_format_set_repaints_the_core_controls();
 	test_passive_format_set_activates_the_modes_rows();

@@ -365,8 +365,18 @@ static int nxs_route_doors(struct nxs_route *priv, struct v4l2_subdev_state *sta
 			continue;
 		ret = enable ? v4l2_subdev_enable_streams(link->door, link->door_pad, BIT_ULL(0))
 			     : v4l2_subdev_disable_streams(link->door, link->door_pad, BIT_ULL(0));
-		if (ret == -EALREADY)
+		/*
+		 * The route alone starts and stops its doors, so a door's stream
+		 * state is the route's. A door found already started or stopped
+		 * missed a start or a stop, and its controls did not follow it.
+		 */
+		if (ret == -EALREADY) {
+			dev_warn(priv->dev,
+				 "link %u: %s was already %s: the door missed a start or a stop\n",
+				 route->sink_pad, link->door->name,
+				 enable ? "streaming" : "stopped");
 			ret = 0;
+		}
 		if (ret) {
 			dev_err(priv->dev, "link %u: %s %s its stream: %d\n", route->sink_pad,
 				link->door->name, enable ? "did not start" : "did not stop", ret);

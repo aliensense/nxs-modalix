@@ -19,11 +19,11 @@
 | Built | container `nxs-modalix-build` (debian:bookworm arm64, gcc 12.2.0-14+deb12u1, binutils 2.40) |
 | Configuration against SiMa's | equal but for the toolchain's symbols: `CC_VERSION_TEXT` and the `RUSTC_*` of a rustc SiMa's builder carried, with `CONFIG_RUST` off |
 | Image banner | `Linux version 6.18.3-modalix (nxs-modalix@sima-2.1.3) (gcc (Debian 12.2.0-14+deb12u1) 12.2.0, GNU ld (GNU Binutils for Debian) 2.40) #1 SMP PREEMPT 2026-09-22 12:10:32 UTC` |
-| `Image` | 36231680 bytes, sha256 `7bc0f5c80b7cc13dd47dcd91299d6f707e19cc5c244757c039d4415ce0472a9a`, the same from two pristine builds |
+| `Image` | 36231680 bytes, sha256 `d0393b67e9c674e7704c815832c46c495dbb09cf46c64743f30a7bc672a0a572`, the same from two pristine builds |
 | vermagic (all three modules) | `6.18.3-modalix SMP preempt mod_unload aarch64` |
-| `nxs-csi2-core.ko` sha256 | `022d2820c88e20027f56f4b00729158464e8e6e32d523a8bbdb1e560307fcd86` |
-| `nxs-csi2.ko` sha256 | `182bb00ea01c7141f237c51473c2dbc026b706b80c1d120b79737f14c879d900` |
-| `nxs-hub-route.ko` sha256 | `0fc7eb672f19453db6e1420314dd8e0957173ccfa3545b3aa1d8dfb86523edc8` |
+| `nxs-csi2-core.ko` sha256 | `46eae3ff817d53b1315d163491b378464a906c5a71f20c5220e4f153fd02b3e6` |
+| `nxs-csi2.ko` sha256 | `0016a536393589460df02472f1e0ef18fc99f9425907c1a9186de17c50ab3fe3` |
+| `nxs-hub-route.ko` sha256 | `357375e0848c92656abe2c26a95b8bf470c41aa3a6173e2ec02335c473cb64ae` |
 
 `builder.sh -c` prints these sums, and the release's `SHA256SUMS.txt` carries the package's.
 
@@ -34,6 +34,7 @@
 | `0001-media-simaai-v4l2-video-validate-a-channel-s-link-on-its-stream.patch` | `simaai-v4l2-video.c` | a capture node of virtual channel 1 to 3 fails STREAMON: its link is validated against stream 0's format |
 | `0002-media-simaai-guard-capture-and-scratch-buffers-against-dma-overruns.patch` | `simaai-v4l2-video.c`, `dw-axi-dmac-platform.c` | a DMA block that runs past a lost frame end writes into the CMA pool's next buffer: a guard after each capture buffer (`video_guard_mb`) and each scratch buffer (`scratch_guard_mb`), 48 MiB by default |
 | `0003-media-simaai-v4l2-video-set-a-capture-node-s-format-on-its-channel.patch` | `simaai-v4l2-video.c` | every capture node's format lands on channel 0 and the receiver's first pixel interface |
+| `0004-media-dwc-mipi-csi2-start-a-pixel-interface-s-own-stream.patch` | `dwc-mipi-csi2.c` | a capture node of virtual channel 1 to 3 starts and stops no stream of its source: the receiver reads every stream on pad 1 |
 
 The patches apply in order with `patch -p1 --fuzz=0` onto the tree at the commit above.
 
@@ -41,6 +42,6 @@ The patches apply in order with `patch -p1 --fuzz=0` onto the tree at the commit
 
 The map header `nxs-csi2-map.h` is generated from the map's one source in the `nxs` tool's tree.
 
-Patch 0002 comes from Aliensense's Modalix bring-up, where it sat on top of further changes to the DMA driver; the patch here applies onto SiMa's stock tree alone. Patches 0001 and 0003 are Aliensense's. All three are the fixes asked of SiMa.
+Patch 0002 comes from Aliensense's Modalix bring-up, where it sat on top of further changes to the DMA driver; the patch here applies onto SiMa's stock tree alone. Patches 0001, 0003 and 0004 are Aliensense's. All four are the fixes asked of SiMa.
 
 The package carries no binary of SiMa's build. Its kernel is built here from SiMa's public tree, and the corresponding source is that tree at the commit above with `kernel/patches/` and the configuration named above.

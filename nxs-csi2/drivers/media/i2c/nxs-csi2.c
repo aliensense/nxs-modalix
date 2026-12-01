@@ -28,8 +28,11 @@
  * binds with the links it has. While no pod answers, or the map serves no
  * mode yet, the door reports the declared mode, offers no row control and
  * fails its stream start with ENODEV. The map is read once a pod answers, at
- * the first format ask or stream start that finds it. A door without the
- * property waits for its map: its probe defers.
+ * the first open of the node, format ask or stream start that finds it. The
+ * door makes its row controls at the first open or stream start that finds
+ * the map read, since the framework takes the handler's lock to add a
+ * control and a format ask holds it. A door without the property waits for
+ * its map: its probe defers.
  *
  * A door whose description changed since it was read, its DESCRIPTOR_EPOCH
  * moved by another personality uploaded into the pod behind it, is read
@@ -142,6 +145,11 @@ struct nxs_csi2 {
 	struct media_pad pad;
 	/* The control handler's lock and the sub-device state's: the map, the rows, the commit. */
 	struct mutex lock;
+	/*
+	 * Orders a build of the row controls (nxs_build_row_ctrls()) against
+	 * the stream ops and the other opens. Taken before lock, never under it.
+	 */
+	struct mutex build_lock;
 
 	struct v4l2_ctrl_handler ctrls;
 	/*
@@ -189,6 +197,10 @@ struct nxs_csi2 {
 	/* LIVE or a range written into the controls: no commit. */
 	bool syncing;
 	bool streaming;
+	/* The row controls stand: made at probe, or at the first open or stream start after it. */
+	bool row_ctrls;
+	/* The row controls are made outside lock: the rows hold still, a set commits nothing. */
+	bool building;
 };
 
 static const struct v4l2_ctrl_ops nxs_csi2_ctrl_ops;
@@ -919,6 +931,30 @@ static int nxs_refresh(struct nxs_csi2 *priv)
 }
 
 /*
+ * A window another committer ran at the door ended READY: the rows' LIVE
+ * cells and ranges moved behind the controls, which follow under the
+ * handler's lock. The core calls this after the window's bus hold, so the
+ * lock order stays the handler's, then the I2C adapter's. The rows hold
+ * still while nxs_build_row_ctrls() makes their controls outside the lock.
+ */
+static void nxs_rows_moved(struct nxs_csi2_core *core)
+{
+	struct nxs_csi2 *priv = container_of(core, struct nxs_csi2, core);
+	int err;
+
+	mutex_lock(&priv->lock);
+	if (priv->building) {
+		mutex_unlock(&priv->lock);
+		return;
+	}
+	err = nxs_refresh(priv);
+	mutex_unlock(&priv->lock);
+	if (err)
+		dev_warn_ratelimited(&priv->client->dev,
+				     "the rows after another committer's commit: bus error %d\n", err);
+}
+
+/*
  * The owner controls read the line and the exposure's bounds the rows hold
  * now, without a paint. Never called inside a set of them.
  */
@@ -1013,8 +1049,11 @@ static int nxs_csi2_s_ctrl(struct v4l2_ctrl *ctrl)
 	/*
 	 * The handler's lock is priv->lock, held by the framework. A passive
 	 * node's bus is another host's: the framework keeps the value and
-	 * raises its event.
+	 * raises its event. A control the build is making stands on no row
+	 * yet, and a set of it commits nothing.
 	 */
+	if (priv->building)
+		return 0;
 	if (ctrl == priv->owner[NXS_OWNER_LINE])
 		return priv->syncing ? 0 : nxs_owner_paint(priv);
 	nxs_ctrl_rows(ctrl, &rows);
@@ -1078,12 +1117,8 @@ static struct v4l2_ctrl *nxs_new_flip(struct nxs_csi2 *priv, struct nxs_csi2_row
 	struct v4l2_ctrl *ctrl;
 
 	ctrl = v4l2_ctrl_new_std(&priv->ctrls, &nxs_csi2_ctrl_ops, id, 0, 1, 1, def);
-	if (ctrl) {
-		/* A flip changes the Bayer order. */
-		if (!priv->monochrome)
-			ctrl->flags |= V4L2_CTRL_FLAG_MODIFY_LAYOUT;
+	if (ctrl)
 		ctrl->priv = row;
-	}
 
 	return ctrl;
 }
@@ -1091,21 +1126,24 @@ static struct v4l2_ctrl *nxs_new_flip(struct nxs_csi2 *priv, struct nxs_csi2_row
 /*
  * HFLIP and VFLIP for the FLIPS bits the row lists. The row backs both: the
  * first as its control and VFLIP beside HFLIP as its pair, so a re-read of
- * the door takes both off the row and puts both back.
+ * the door takes both off the row and puts both back. The adapter takes
+ * them in nxs_take_row_ctrls().
  */
 static void nxs_new_flips(struct nxs_csi2 *priv, struct nxs_csi2_row *row)
 {
+	struct v4l2_ctrl *hflip = NULL;
+	struct v4l2_ctrl *vflip = NULL;
 	u32 bits = 0;
 	unsigned int i;
 
 	for (i = 0; i < row->count; i++)
 		bits |= nxs_csi2_row_value(row, i);
 	if (bits & NXS_FLIP_X)
-		priv->hflip = nxs_new_flip(priv, row, V4L2_CID_HFLIP, row->def & NXS_FLIP_X);
+		hflip = nxs_new_flip(priv, row, V4L2_CID_HFLIP, row->def & NXS_FLIP_X);
 	if (bits & NXS_FLIP_Y)
-		priv->vflip = nxs_new_flip(priv, row, V4L2_CID_VFLIP, row->def & NXS_FLIP_Y);
-	row->ctrl = priv->hflip ? priv->hflip : priv->vflip;
-	row->pair = priv->hflip ? priv->vflip : NULL;
+		vflip = nxs_new_flip(priv, row, V4L2_CID_VFLIP, row->def & NXS_FLIP_Y);
+	row->ctrl = hflip ? hflip : vflip;
+	row->pair = hflip ? vflip : NULL;
 }
 
 static struct v4l2_ctrl *nxs_std_ctrl(struct nxs_csi2 *priv, unsigned int id)
@@ -1164,22 +1202,81 @@ static void nxs_cluster(struct v4l2_ctrl **cluster, struct v4l2_ctrl **ctrls, un
 
 /*
  * The standard controls on the rows this adapter maps, in lines of the line
- * in effect, the core's controls on the rows it offers, and HBLANK,
- * PIXEL_RATE and LINK_FREQ for the line and the bus. STREAM and MODE are no
- * controls: s_stream commits the stream, and the mode is the declared
- * parameter the format reports. A passive node's rows are its tree's, and
- * its owner controls stand beside them. A door no pod answered at when it
- * probed, and a passive node without rows, carry the line's and the bus's
- * controls alone.
+ * in effect, and the core's controls on the rows it offers. STREAM and MODE
+ * are no controls: s_stream commits the stream, and the mode is the
+ * declared parameter the format reports. The framework takes the handler's
+ * lock to add each control, so the caller holds none. It writes the rows'
+ * ctrl and pair and the new controls alone: the fields a pad op reads are
+ * nxs_take_row_ctrls()'s.
+ */
+static int nxs_new_row_ctrls(struct nxs_csi2 *priv)
+{
+	unsigned int i;
+
+	for (i = 0; i < priv->core.param_count; i++) {
+		struct nxs_csi2_row *row = &priv->core.rows[i];
+
+		switch (row->std) {
+		case NXS_PARAM_ID_EXPOSURE_US:
+			nxs_new_std(priv, row, V4L2_CID_EXPOSURE);
+			break;
+		case NXS_PARAM_ID_FRAME_RATE_MFPS:
+			nxs_new_std(priv, row, V4L2_CID_VBLANK);
+			break;
+		case NXS_PARAM_ID_GAIN_MDB:
+			nxs_new_std(priv, row, V4L2_CID_ANALOGUE_GAIN);
+			break;
+		case NXS_PARAM_ID_FLIPS:
+			nxs_new_flips(priv, row);
+			break;
+		default:
+			break;
+		}
+	}
+
+	return nxs_csi2_core_init_controls(&priv->core, &priv->ctrls, NXS_CSI2_CID_BASE);
+}
+
+/*
+ * The row controls into the adapter: HFLIP and VFLIP off the FLIPS row,
+ * their layout flag, and the clusters. Under the handler's lock once the
+ * sub-device registered.
+ */
+static void nxs_take_row_ctrls(struct nxs_csi2 *priv)
+{
+	struct nxs_csi2_row *row = nxs_std_row(priv, NXS_PARAM_ID_FLIPS);
+	struct v4l2_ctrl *apply[2];
+	struct v4l2_ctrl *flips[2];
+	unsigned int i;
+
+	if (row && row->ctrl) {
+		priv->hflip = row->ctrl->id == V4L2_CID_HFLIP ? row->ctrl : NULL;
+		priv->vflip = priv->hflip ? row->pair : row->ctrl;
+	}
+	flips[0] = priv->hflip;
+	flips[1] = priv->vflip;
+	/* A flip changes the Bayer order. */
+	for (i = 0; i < ARRAY_SIZE(flips); i++)
+		if (flips[i] && !priv->monochrome)
+			flips[i]->flags |= V4L2_CTRL_FLAG_MODIFY_LAYOUT;
+	nxs_cluster(priv->flips, flips, ARRAY_SIZE(flips));
+	apply[0] = nxs_std_ctrl(priv, NXS_PARAM_ID_EXPOSURE_US);
+	apply[1] = nxs_std_ctrl(priv, NXS_PARAM_ID_GAIN_MDB);
+	nxs_cluster(priv->apply, apply, ARRAY_SIZE(apply));
+}
+
+/*
+ * The row controls, nxs_new_row_ctrls()'s, with HBLANK, PIXEL_RATE and
+ * LINK_FREQ for the line and the bus. A passive node's rows are its tree's,
+ * and its owner controls stand beside them. A door no pod answered at when
+ * it probed, and a passive node without rows, carry the line's and the
+ * bus's controls alone, the door until nxs_build_row_ctrls().
  */
 static int nxs_init_controls(struct nxs_csi2 *priv)
 {
 	struct v4l2_ctrl_handler *hdl = &priv->ctrls;
 	struct device *dev = &priv->client->dev;
 	struct v4l2_fwnode_device_properties props;
-	struct v4l2_ctrl *apply[2];
-	struct v4l2_ctrl *flips[2];
-	unsigned int i;
 	s64 hblank;
 	int err;
 
@@ -1191,27 +1288,7 @@ static int nxs_init_controls(struct nxs_csi2 *priv)
 	hblank = nxs_hblank(priv);
 
 	if (priv->core.param_count) {
-		for (i = 0; i < priv->core.param_count; i++) {
-			struct nxs_csi2_row *row = &priv->core.rows[i];
-
-			switch (row->std) {
-			case NXS_PARAM_ID_EXPOSURE_US:
-				nxs_new_std(priv, row, V4L2_CID_EXPOSURE);
-				break;
-			case NXS_PARAM_ID_FRAME_RATE_MFPS:
-				nxs_new_std(priv, row, V4L2_CID_VBLANK);
-				break;
-			case NXS_PARAM_ID_GAIN_MDB:
-				nxs_new_std(priv, row, V4L2_CID_ANALOGUE_GAIN);
-				break;
-			case NXS_PARAM_ID_FLIPS:
-				nxs_new_flips(priv, row);
-				break;
-			default:
-				break;
-			}
-		}
-		err = nxs_csi2_core_init_controls(&priv->core, hdl, NXS_CSI2_CID_BASE);
+		err = nxs_new_row_ctrls(priv);
 		if (err)
 			goto free;
 		nxs_new_owner(priv);
@@ -1232,14 +1309,10 @@ static int nxs_init_controls(struct nxs_csi2 *priv)
 		goto free;
 	}
 
-	apply[0] = nxs_std_ctrl(priv, NXS_PARAM_ID_EXPOSURE_US);
-	apply[1] = nxs_std_ctrl(priv, NXS_PARAM_ID_GAIN_MDB);
-	nxs_cluster(priv->apply, apply, ARRAY_SIZE(apply));
-	flips[0] = priv->hflip;
-	flips[1] = priv->vflip;
-	nxs_cluster(priv->flips, flips, ARRAY_SIZE(flips));
+	nxs_take_row_ctrls(priv);
 	if (priv->owner[NXS_OWNER_LINE])
 		v4l2_ctrl_cluster(NXS_OWNER_CTRLS, priv->owner);
+	priv->row_ctrls = priv->passive || priv->core.read;
 
 	err = v4l2_fwnode_device_parse(dev, &props);
 	if (err)
@@ -1276,8 +1349,7 @@ static bool nxs_empty(int err)
  *
  * The sub-device's session on the link stands from here to remove, so a
  * control set commits whenever the map takes a commit, streaming or not. A
- * set that meets the map INERT waits for stream on, and a set that meets a
- * commit of the port's owner in flight fails with EBUSY.
+ * set that meets the map INERT waits for stream on.
  */
 /* The formats, the format in effect and the line row of the map the core holds. */
 static int nxs_attach_fmts(struct nxs_csi2 *priv)
@@ -1301,8 +1373,8 @@ static int nxs_attach_fmts(struct nxs_csi2 *priv)
 }
 
 /*
- * @locked is a caller that holds priv->lock, the controls' handler's: a
- * format ask or a stream start, never the probe.
+ * @locked is a caller that holds priv->lock, the controls' handler's: an
+ * open, a format ask or a stream start, never the probe.
  */
 static int nxs_attach(struct nxs_csi2 *priv, bool locked)
 {
@@ -1314,9 +1386,7 @@ static int nxs_attach(struct nxs_csi2 *priv, bool locked)
 	if (!err)
 		err = nxs_attach_fmts(priv);
 	if (err) {
-		core->read = false;
-		core->param_count = 0;
-		core->mode_count = 0;
+		nxs_csi2_core_unread(core);
 		priv->line_row = -1;
 	}
 
@@ -1325,25 +1395,49 @@ static int nxs_attach(struct nxs_csi2 *priv, bool locked)
 
 /*
  * The map of a door whose pod answered after the probe, read at the first
- * format ask or stream start that finds it: the formats become the map's,
- * and the line's and the bus's controls follow its mode. The row controls
- * stand on the rows read at probe, so such a door offers none until it
- * binds again. NXS_DOOR_EMPTY while no pod answers.
+ * open, format ask, stream start or asked window that finds it: the
+ * formats become the map's, and the line's and the bus's controls follow
+ * its mode. The row controls follow at the first open or stream start that
+ * finds the map read (nxs_build_row_ctrls()). Returns the read's errno.
  */
-static int nxs_ensure_map(struct nxs_csi2 *priv)
+static int nxs_take_map(struct nxs_csi2 *priv)
 {
 	int err;
 
 	if (priv->passive || priv->core.read)
 		return 0;
 	err = nxs_attach(priv, true);
-	if (nxs_empty(err))
-		return NXS_DOOR_EMPTY;
 	if (err)
 		return err;
 	nxs_apply_ranges(priv);
 
 	return 0;
+}
+
+/* nxs_take_map(), NXS_DOOR_EMPTY while no pod answers. */
+static int nxs_ensure_map(struct nxs_csi2 *priv)
+{
+	const int err = nxs_take_map(priv);
+
+	return nxs_empty(err) ? NXS_DOOR_EMPTY : err;
+}
+
+/*
+ * A request names the door while it reads unread: the map is read under the
+ * handler's lock, after a reread in flight that holds it. The core calls
+ * this with the doors' semaphore held, so the lock order is the semaphore,
+ * the handler's lock, then the I2C adapter's.
+ */
+static int nxs_read_door(struct nxs_csi2_core *core)
+{
+	struct nxs_csi2 *priv = container_of(core, struct nxs_csi2, core);
+	int err;
+
+	mutex_lock(&priv->lock);
+	err = nxs_take_map(priv);
+	mutex_unlock(&priv->lock);
+
+	return err;
 }
 
 /*
@@ -1361,9 +1455,7 @@ static int nxs_reread_map(struct nxs_csi2 *priv)
 	if (!err)
 		err = nxs_attach_fmts(priv);
 	if (err) {
-		core->read = false;
-		core->param_count = 0;
-		core->mode_count = 0;
+		nxs_csi2_core_unread(core);
 		priv->line_row = -1;
 	}
 	if (nxs_empty(err))
@@ -1393,6 +1485,49 @@ static int nxs_follow_map(struct nxs_csi2 *priv, struct nxs_csi2_status *status)
 		return err;
 
 	return nxs_csi2_core_read_status(&priv->core, status);
+}
+
+/*
+ * The row controls of a door whose map was first read after its probe, at
+ * the node's open or the stream start that finds the map read, once per
+ * bind: a second control of an id leaves the handler's lookup. The
+ * framework takes the handler's lock, priv->lock, to add each control, and
+ * a format ask that reads the map first holds it as the state lock. So the
+ * controls are made outside it, and priv->building holds the rows still
+ * meanwhile: a pad op reports the format in effect and reads the door at
+ * its next ask, and a set of a control the adapter just made commits
+ * nothing. The caller holds build_lock, which keeps the stream ops and
+ * another open out.
+ */
+static void nxs_build_row_ctrls(struct nxs_csi2 *priv)
+{
+	struct nxs_csi2_core *core = &priv->core;
+	struct device *dev = &priv->client->dev;
+	int err;
+
+	lockdep_assert_held(&priv->build_lock);
+	mutex_lock(&priv->lock);
+	err = nxs_ensure_map(priv);
+	if (err || priv->row_ctrls || !core->param_count) {
+		mutex_unlock(&priv->lock);
+		return;
+	}
+	priv->building = true;
+	mutex_unlock(&priv->lock);
+
+	err = nxs_new_row_ctrls(priv);
+
+	mutex_lock(&priv->lock);
+	priv->building = false;
+	priv->row_ctrls = true;
+	nxs_take_row_ctrls(priv);
+	mutex_unlock(&priv->lock);
+	if (err)
+		dev_err(dev, "camera door at 0x%02x: its row controls failed: %d\n",
+			priv->client->addr, err);
+	else
+		dev_info(dev, "camera door at 0x%02x: the controls of its %u rows, made after the probe\n",
+			 priv->client->addr, core->param_count);
 }
 
 /* A flip changes the Bayer order, so none changes while the stream runs. */
@@ -1503,6 +1638,9 @@ static int nxs_adopt_mode(struct nxs_csi2 *priv)
 	u32 line;
 	int err;
 
+	/* The rows hold still while nxs_build_row_ctrls() makes their controls. */
+	if (priv->building)
+		return 0;
 	err = nxs_ensure_map(priv);
 	if (err)
 		return err == NXS_DOOR_EMPTY ? 0 : err;
@@ -1686,17 +1824,22 @@ static int nxs_csi2_get_selection(struct v4l2_subdev *sd, struct v4l2_subdev_sta
 	}
 }
 
+/* A stream start makes the row controls of a map read since the probe first. */
 static int nxs_csi2_s_stream(struct v4l2_subdev *sd, int enable)
 {
 	struct nxs_csi2 *priv = to_nxs_csi2(sd);
 	int err = 0;
 
+	mutex_lock(&priv->build_lock);
+	if (enable)
+		nxs_build_row_ctrls(priv);
 	mutex_lock(&priv->lock);
 	if (priv->passive)
 		priv->streaming = enable;
 	else
 		err = enable ? nxs_stream_on(priv) : nxs_stream_off(priv);
 	mutex_unlock(&priv->lock);
+	mutex_unlock(&priv->build_lock);
 
 	return err;
 }
@@ -1710,11 +1853,14 @@ static int nxs_csi2_pre_streamon(struct v4l2_subdev *sd, u32 flags)
 	struct nxs_csi2 *priv = to_nxs_csi2(sd);
 	int err;
 
+	mutex_lock(&priv->build_lock);
+	nxs_build_row_ctrls(priv);
 	mutex_lock(&priv->lock);
 	err = nxs_adopt_mode(priv);
 	if (!err && priv->core.read && !priv->streaming && !priv->passive)
 		err = nxs_csi2_core_park(&priv->core);
 	mutex_unlock(&priv->lock);
+	mutex_unlock(&priv->build_lock);
 
 	return err == NXS_DOOR_EMPTY ? 0 : err;
 }
@@ -1737,8 +1883,24 @@ static const struct v4l2_subdev_ops nxs_csi2_subdev_ops = {
 	.pad = &nxs_csi2_pad_ops,
 };
 
+/*
+ * A client opens the node, under no lock of the sub-device: the row
+ * controls of a map that reads now stand before it asks for one.
+ */
+static int nxs_csi2_open(struct v4l2_subdev *sd, struct v4l2_subdev_fh *fh)
+{
+	struct nxs_csi2 *priv = to_nxs_csi2(sd);
+
+	mutex_lock(&priv->build_lock);
+	nxs_build_row_ctrls(priv);
+	mutex_unlock(&priv->build_lock);
+
+	return 0;
+}
+
 static const struct v4l2_subdev_internal_ops nxs_csi2_internal_ops = {
 	.init_state = nxs_csi2_init_state,
+	.open = nxs_csi2_open,
 };
 
 /* ---- the endpoint and the map ---------------------------------------- */
@@ -1853,11 +2015,14 @@ static int nxs_csi2_probe(struct i2c_client *client)
 		return -ENOMEM;
 	priv->client = client;
 	priv->core.adapter_ops = &nxs_csi2_ctrl_ops;
+	priv->core.rows_moved = nxs_rows_moved;
+	priv->core.read_door = nxs_read_door;
 	priv->line_row = -1;
 	priv->passive = device_property_read_bool(dev, "aliensense,passive");
 	priv->deserializer = device_property_read_bool(dev, "aliensense,deserializer");
 	priv->monochrome = device_property_read_bool(dev, "aliensense,monochrome");
 	mutex_init(&priv->lock);
+	mutex_init(&priv->build_lock);
 
 	err = nxs_parse_endpoint(priv);
 	if (err)
@@ -1886,6 +2051,9 @@ static int nxs_csi2_probe(struct i2c_client *client)
 	err = v4l2_async_register_subdev_sensor(&priv->sd);
 	if (err)
 		goto state;
+	/* A passive node's bus is another host's: it runs no window, its own or an asked one. */
+	if (!priv->passive)
+		nxs_csi2_core_join(&priv->core);
 	return 0;
 
 state:
@@ -1895,6 +2063,7 @@ entity:
 ctrls:
 	v4l2_ctrl_handler_free(&priv->ctrls);
 destroy:
+	mutex_destroy(&priv->build_lock);
 	mutex_destroy(&priv->lock);
 
 	return err;
@@ -1905,10 +2074,12 @@ static void nxs_csi2_remove(struct i2c_client *client)
 	struct v4l2_subdev *sd = i2c_get_clientdata(client);
 	struct nxs_csi2 *priv = to_nxs_csi2(sd);
 
+	nxs_csi2_core_leave(&priv->core);
 	v4l2_async_unregister_subdev(sd);
 	v4l2_subdev_cleanup(sd);
 	media_entity_cleanup(&sd->entity);
 	v4l2_ctrl_handler_free(&priv->ctrls);
+	mutex_destroy(&priv->build_lock);
 	mutex_destroy(&priv->lock);
 }
 
