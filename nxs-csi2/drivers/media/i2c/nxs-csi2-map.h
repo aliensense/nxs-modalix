@@ -13,7 +13,7 @@
 #define NXS_CSI2_MAP_H
 
 /* The product version, MAJOR.MINOR.PATCH, this header belongs to. */
-#define NXS_VERSION	"1.3.0"
+#define NXS_VERSION	"1.4.0"
 
 /*
  * MapReg: The NXS Device Interface, one layout at every door of every
@@ -1042,7 +1042,7 @@ static inline unsigned int nxs_csi2_data_type_pixel_bits(unsigned int code)
  * The release this device runs, served at `RELEASE`: MAJOR, MINOR and PATCH
  * one byte each from the low byte up, then 0, the product's `VERSION` file.
  */
-#define NXS_RELEASE_VALUE	769
+#define NXS_RELEASE_VALUE	1025
 /* Bytes a read latches at its first byte, the header. */
 #define NXS_MAP_LATCH_SIZE	256
 /* Bytes the `DESCRIPTION` window serves per `DESC_PAGE`. */

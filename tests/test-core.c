@@ -307,7 +307,7 @@ static void test_probe_reads_the_header_and_the_description(void)
 	CHECK(core.read);
 	CHECK(core.param_count == IMX900_ROWS && core.door_rows == IMX900_ROWS);
 	CHECK(core.mode_count == 4 && core.capacity == 256 && core.cells == 0x1000);
-	CHECK(core.release[0] == 1 && core.release[1] == 3 && core.release[2] == 0);
+	CHECK(core.release[0] == 1 && core.release[1] == 4 && core.release[2] == 0);
 	CHECK(!strcmp(core.rows[0].name, "exposure") && core.rows[0].id == NXS_PARAM_ID_EXPOSURE_US);
 	CHECK(core.rows[0].live == 4216 && core.rows[0].range[NXS_CSI2_MAX] == 19000);
 	CHECK(core.rows[2].range[NXS_CSI2_STEP] == 100);
@@ -4011,7 +4011,7 @@ out:
 static void test_module_version_names_the_layout(void)
 {
 	begin("the module version names the layout and the release");
-	CHECK(!strcmp(kstub_module_version, "layout 1.3, release " NXS_VERSION));
+	CHECK(!strcmp(kstub_module_version, "layout 1.4, release " NXS_VERSION));
 }
 
 int main(int argc, char **argv)

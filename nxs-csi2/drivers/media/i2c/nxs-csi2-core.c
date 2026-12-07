@@ -80,7 +80,7 @@
  * built from.
  */
 #define NXS_CORE_LAYOUT_MAJOR	1
-#define NXS_CORE_LAYOUT_MINOR	3
+#define NXS_CORE_LAYOUT_MINOR	4
 /* One part of a RELEASE value: MAJOR, MINOR and PATCH from the low byte. */
 #define NXS_RELEASE_PART(v, i)	(((v) >> (8 * (i))) & 0xff)
 static_assert(NXS_RELEASE_PART(NXS_RELEASE_VALUE, 0) == NXS_CORE_LAYOUT_MAJOR &&

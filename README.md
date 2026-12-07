@@ -4,7 +4,7 @@ The kernel side of the NXS camera stack on a SiMa.ai Modalix. It holds the camer
 
 ## Install
 
-Take the package for the board's SiMa release from the release page and install it:
+Take the package for the board's SiMa release and NXS version from the release page `<release>+nxs<version>`, such as `2.1.3+nxs1.4.0`, and install it:
 
 ```sh
 sudo apt install ./nxs-modalix_2.1.3_arm64.deb
@@ -12,7 +12,7 @@ sudo apt install ./nxs-modalix_2.1.3_arm64.deb
 
 It installs:
 
-- `nxs-csi2-core.ko`, `nxs-csi2.ko` and `nxs-hub-route.ko` under `/lib/modules/6.18.3-modalix/updates/drivers/media/i2c/`, with their DKMS source under `/usr/src/nxs-csi2-1.3.0/`. A depmod override makes them load in place of a DKMS build of the same driver.
+- `nxs-csi2-core.ko`, `nxs-csi2.ko` and `nxs-hub-route.ko` under `/lib/modules/6.18.3-modalix/updates/drivers/media/i2c/`, with their DKMS source under `/usr/src/nxs-csi2-1.4.0/`. A depmod override makes them load in place of a DKMS build of the same driver.
 - The kernel under `/usr/lib/nxs-modalix/`, then into U-Boot's boot slot the running kernel did not boot from, `/boot/boot-1/` on a fresh image. SiMa's Image of that slot stays beside it as `Image.sima`, and the other slot keeps SiMa's kernel. The package points U-Boot's `boot_path` at its slot with `fw_setenv` and prints the slot and the overlays `dtbos` names.
 - The udev rules. They name the camera connectors' buses `/dev/i2c-cam0` and `/dev/i2c-cam1`. They give the door driver's node `/dev/nxs-door` to the `i2c` group with mode 0660. They give the capture nodes, the media graphs and the DMA heaps to the `video` group. They set the capture buffers' DMA guard at 32 MiB.
 - The Fast DDS profile of the camera nodes, `/etc/nxs-modalix/fastdds.xml`.
@@ -45,5 +45,6 @@ ls output/
 - `build/kernel-slot`: the install of the kernel into a boot slot, its removal and its status.
 - `rootfs/`: the files the package installs under `/etc`.
 - `debian/`: the package's maintainer scripts.
-- `.github/workflows/build.yml`: the release build. A tag named after the SiMa release (`2.1.3`) builds the package on this repository's arm64 runners and publishes it with the source tarball and `SHA256SUMS.txt`.
+- `build/release-tag.sh`: the release tag's gate, which `build/test-release-tag.sh` checks.
+- `.github/workflows/build.yml`: the release build. A package's tag, `<release>+nxs<version>` or a candidate's `<release>+nxs<version>rc<n>`, builds the package on this repository's arm64 runners. It publishes the package with the source tarball and `SHA256SUMS.txt` on a new release page of the tag's name. A candidate's page is a pre-release, and no page's files are replaced.
 - `MANIFEST.md`: SiMa's tree and packages, by URL and checksum, and the build record.

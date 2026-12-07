@@ -10,7 +10,7 @@
 | Tree tarball sha256 | `598fa95882abf441f20c0054834396ffddc72822d56c29370dc083f9327fdfe3` |
 | Configuration | `/boot/config-6.18.3-modalix` of `linux-image-6.18.3-modalix_6.18.3-4837_arm64.deb`, sha256 `1a878c4d686558a7f60812da6dd0bac34dcadd214068fe0c053868ddf7edfb20`, from `https://repo.sima.ai/elxr/deb/release/pool/non-free/l/linux-upstream/` |
 | Headers package | `linux-headers-6.18.3-modalix_6.18.3-4837_arm64.deb`, sha256 `775f264110be597b9dee001eb1541113bfc8488c50a9339c141492a911a91f49`, same pool |
-| Camera door modules | `nxs-csi2-core`, `nxs-csi2` and `nxs-hub-route` from `nxs-csi2/`, the DKMS package `nxs-csi2` 1.3.0 |
+| Camera door modules | `nxs-csi2-core`, `nxs-csi2` and `nxs-hub-route` from `nxs-csi2/`, the DKMS package `nxs-csi2` 1.4.0 |
 
 ## Build record
 
@@ -21,7 +21,7 @@
 | Image banner | `Linux version 6.18.3-modalix (nxs-modalix@sima-2.1.3) (gcc (Debian 12.2.0-14+deb12u1) 12.2.0, GNU ld (GNU Binutils for Debian) 2.40) #1 SMP PREEMPT 2026-09-22 12:10:32 UTC` |
 | `Image` | 36231680 bytes, sha256 `d0393b67e9c674e7704c815832c46c495dbb09cf46c64743f30a7bc672a0a572`, the same from two pristine builds |
 | vermagic (all three modules) | `6.18.3-modalix SMP preempt mod_unload aarch64` |
-| `nxs-csi2-core.ko` sha256 | `46eae3ff817d53b1315d163491b378464a906c5a71f20c5220e4f153fd02b3e6` |
+| `nxs-csi2-core.ko` sha256 | `5f22745597a5c2264c549c9dcfa2f5901cba707a7dfe3a9959a0826dfc711332` |
 | `nxs-csi2.ko` sha256 | `0016a536393589460df02472f1e0ef18fc99f9425907c1a9186de17c50ab3fe3` |
 | `nxs-hub-route.ko` sha256 | `357375e0848c92656abe2c26a95b8bf470c41aa3a6173e2ec02335c473cb64ae` |
 

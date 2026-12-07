@@ -60,7 +60,7 @@ done
 [ "$(modinfo -k "${KERNEL}" -F vermagic nxs-hub-route)" = "${KERNEL} SMP preempt mod_unload aarch64" ] || fail "vermagic"
 modinfo -k "${KERNEL}" -F depends nxs-csi2 | grep -q nxs-csi2-core || fail "nxs-csi2 does not depend on its core"
 for file in /etc/udev/rules.d/99-nxs-modalix.rules /etc/depmod.d/nxs-modalix.conf /etc/nxs-modalix/fastdds.xml \
-            /usr/src/nxs-csi2-1.3.0/dkms.conf /usr/src/nxs-modalix-2.1.3/kernel/patches \
+            /usr/src/nxs-csi2-1.4.0/dkms.conf /usr/src/nxs-modalix-2.1.3/kernel/patches \
             /usr/lib/nxs-modalix/kernel-slot /usr/share/doc/nxs-modalix/copyright; do
     [ -e "${file}" ] || fail "${file} is missing"
 done

@@ -116,7 +116,7 @@ struct fake_door {
 
 /*
  * A door of @capacity rows with its CELLS region at @cells, its window at
- * 0x8000 and the description @desc, MAP_ID, DOOR 2 and RELEASE 1.3.0, READY.
+ * 0x8000 and the description @desc, MAP_ID, DOOR 2 and RELEASE 1.4.0, READY.
  */
 void fake_door_init(struct fake_door *door, u16 cells, u16 capacity, const u8 *desc, u32 size);
 /* The header's counts: PARAM_COUNT and PERSONALITY_COUNT. */

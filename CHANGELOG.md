@@ -1,8 +1,19 @@
 # Changelog
 
-All notable changes to the NXS camera package for the SiMa.ai Modalix: the modules, the kernel, the udev rules, the Fast DDS profile and the package itself. The format follows Keep a Changelog; a version is the SiMa release the package is built for and the NXS version, `<release>+nxs<X.Y.Z>`. The package's version adds the build's Debian revision, `-<n>`. The release section of a tag is `[<release>+nxs<X.Y.Z>]`, dated when the tag is cut.
+All notable changes to the NXS camera package for the SiMa.ai Modalix. They cover the modules, the kernel, the udev rules, the Fast DDS profile and the package itself. The format follows Keep a Changelog. A version is the SiMa release the package is built for and the NXS version, `<release>+nxs<X.Y.Z>`. The package's version adds the build's Debian revision, `-<n>`.
+
+A package's tag is `<release>+nxs<X.Y.Z>`, and a candidate's adds `rc<n>`. Both take the release body from the section `[<release>+nxs<X.Y.Z>]`, dated when the release's tag is cut.
 
 ## [Unreleased]
+
+## [2.1.3+nxs1.4.0]
+
+### Changed
+- The package of NXS 1.4.0 for SiMa.ai Palette 2.1.3: `nxs-modalix_2.1.3_arm64.deb`, version `2.1.3+nxs1.4.0-1`. Its release page is `2.1.3+nxs1.4.0` of `aliensense/nxs-modalix`, and a candidate's is `2.1.3+nxs1.4.0rc<n>`. The page `2.1.3` keeps the package of NXS 1.3.0.
+- `nxs-csi2-map.h` is the map header of NXS 1.4.0. It differs from 1.3.0's in `NXS_VERSION` "1.4.0" and `NXS_RELEASE_VALUE` 1025 alone, and no cell, id or record changes.
+- The camera door modules read a camera door as the package of NXS 1.3.0 does. `nxs-csi2-core` names `layout 1.4, release 1.4.0` in its module version.
+- The camera door modules are the DKMS package `nxs-csi2` 1.4.0, with their source under `/usr/src/nxs-csi2-1.4.0/`.
+- The kernel and its four fixes, the udev rules, the Fast DDS profile and the logind drop-in are the 1.3.0 package's.
 
 ## [2.1.3+nxs1.3.0] - 2026-11-18
 
