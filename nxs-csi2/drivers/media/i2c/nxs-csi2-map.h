@@ -872,14 +872,19 @@ static inline unsigned int nxs_csi2_data_type_pixel_bits(unsigned int code)
  * carry names; `MODEL` the model asset a module personality names, its
  * name and SHA-256 in the `FileField` layout; `INSTANCE_CAL` the
  * calibration a personality takes, its record's layout and size and the
- * names of its procedures in the `InstanceCalField` layout;
+ * names of its procedures in the `InstanceCalField` layout; `DRAWING` a
+ * subsystem's drawing, which the solver flattens and no device reads;
+ * `BODY` the length and the CRC-32 of the body a `FUNCTION`, a
+ * `NEURAL` or a `CALIBRATION` image carries after its trailer;
+ * `BUILT_IN` one built-in block's description in its device's own
+ * image;
  * `VENDOR_BASE`..`VENDOR_BASE + 15` are never interpreted. A new record
  * type, or a field retired from a record, moves the format's minor. A
  * retired record type (`retired: true`: `SHIPPED`) is written by no
  * compiler and skipped by every decoder, and its number stays reserved;
  * the firmware reads no record but `PARAMS`, `ROW_VALUES`, `OUTPUTS`,
- * `PORTS`, `INSTANCE_CAL` and `CAMERA_MAP`, so retiring another moves
- * neither `NXS_MAJOR` nor `NXS_MINOR`.
+ * `PORTS`, `INSTANCE_CAL`, `CAMERA_MAP` and `BODY`, so retiring another
+ * moves neither `NXS_MAJOR` nor `NXS_MINOR`.
  */
 #define NXS_TRAILER_RECORD_MODES	1
 #define NXS_TRAILER_RECORD_CONTROLS	2
@@ -941,6 +946,27 @@ static inline unsigned int nxs_csi2_data_type_pixel_bits(unsigned int code)
  * digest
  */
 #define NXS_TRAILER_RECORD_GRAPH_SOURCE	16
+/*
+ * the body a `FUNCTION`, a `NEURAL` or a `CALIBRATION` image carries,
+ * `BODY_RECORD_SIZE` bytes in the `BodyField` layout of
+ * constants/nxs_map.yaml: the body's length and its CRC-32. The body starts
+ * at the first multiple of `BODY_ALIGN` past the trailer, the pad bytes
+ * before it read 0, and it ends the image. Each of the three models carries
+ * exactly one, and a reader refuses the record on any other model
+ */
+#define NXS_TRAILER_RECORD_BODY	18
+/*
+ * a subsystem's drawing, compact ASCII JSON of five keys in a fixed order:
+ * `summary`, `nodes` the inner blocks by name with each one's type and
+ * parameters, `connections` the lines between their ports, `ports` each
+ * port the subsystem shows by the inner end it maps to, and `parameters`
+ * each parameter it shows by the inner row it sets; each map holds its
+ * entries in the order its source states them. It rides a `SCHEDULE` image
+ * with an empty program, beside the `IDENTITY` that names the subsystem's
+ * type, and a loader refuses it on any other model. The solver flattens it,
+ * and no device reads it
+ */
+#define NXS_TRAILER_RECORD_DRAWING	19
 /*
  * the entries a program of the `SCHEDULE` model names, one `ENTRY_ROW_SIZE`
  * row each in the `EntryField` layout: the value that selects the entry and
@@ -1015,6 +1041,16 @@ static inline unsigned int nxs_csi2_data_type_pixel_bits(unsigned int code)
  * program entries the executor runs by its index
  */
 #define NXS_TRAILER_RECORD_GRAPH_SCHEDULES	29
+/*
+ * one built-in block of the device whose own image carries it: the block's
+ * description image, a `SCHEDULE` image with an empty program named by the
+ * block's type, which carries its `IDENTITY`, `PORTS`, `PARAMS`,
+ * `PRESENTATION` and a `LAWS` record of the `PROCESSING` family. The
+ * device's own image, a `SCHEDULE` image, carries one per built-in block.
+ * The device's parser keeps the record on any model, as it keeps every
+ * trailer record
+ */
+#define NXS_TRAILER_RECORD_BUILT_IN	31
 #define NXS_TRAILER_RECORD_VENDOR_BASE	224
 
 /*
