@@ -74,7 +74,7 @@ NXS_VERSION="$(sed -n 's/^#define[[:space:]]\{1,\}NXS_VERSION[[:space:]]\{1,\}"\
 [[ -n "${NXS_VERSION}" ]] || { echo "error: ${MAP_HEADER} carries no NXS_VERSION" >&2; exit 1; }
 DRIVER_PACKAGE="$(sed -n 's/^PACKAGE_NAME="\(.*\)"$/\1/p' "${REPO_DIR}/nxs-csi2/dkms.conf")"
 DRIVER_VERSION="$(sed -n 's/^PACKAGE_VERSION="\(.*\)"$/\1/p' "${REPO_DIR}/nxs-csi2/dkms.conf")"
-DEB_REVISION="2"
+DEB_REVISION="3"
 DEB_VERSION="${SIMA_RELEASE}+nxs${NXS_VERSION}-${DEB_REVISION}"
 DEB_MAINTAINER="${DEB_MAINTAINER:-Aliensense <nxs@aliensense.com>}"
 # The modules the package builds, and where it installs them under /lib/modules/<release>/.
@@ -108,15 +108,14 @@ headers() {
     fi
 }
 
-# SiMa's kernel configuration, from its image package.
+# SiMa's kernel configuration, the one file taken out of its image package.
 sima_config() {
     mkdir -p "${WORK_DIR}"
     fetch "${SIMA_POOL}/${IMAGE_DEB}" "${WORK_DIR}/${IMAGE_DEB}" "${IMAGE_SHA256}"
     if [ ! -f "${SIMA_CONFIG}" ]; then
-        rm -rf "${WORK_DIR}/image"
-        dpkg-deb -x "${WORK_DIR}/${IMAGE_DEB}" "${WORK_DIR}/image"
-        cp "${WORK_DIR}/image/boot/config-${KERNEL_RELEASE}" "${SIMA_CONFIG}"
-        rm -rf "${WORK_DIR}/image"
+        dpkg-deb --fsys-tarfile "${WORK_DIR}/${IMAGE_DEB}" \
+            | tar -xO "./boot/config-${KERNEL_RELEASE}" > "${SIMA_CONFIG}.part"
+        mv "${SIMA_CONFIG}.part" "${SIMA_CONFIG}"
     fi
 }
 
@@ -282,7 +281,7 @@ Depends: kmod, udev
 Description: NXS camera modules and kernel for SiMa.ai Modalix release ${SIMA_RELEASE}
  The NXS camera door modules for kernel ${KERNEL_RELEASE}, nxs-csi2-core,
  nxs-csi2 and nxs-hub-route, prebuilt beside their DKMS source. SiMa's
- kernel of release ${SIMA_RELEASE} rebuilt with four fixes of its camera
+ kernel of release ${SIMA_RELEASE} rebuilt with five fixes of its camera
  receiver, installed into U-Boot's second boot slot beside SiMa's own. The
  udev rules of the camera buses, the capture nodes and the DMA guard, and
  the Fast DDS profile of the camera nodes.

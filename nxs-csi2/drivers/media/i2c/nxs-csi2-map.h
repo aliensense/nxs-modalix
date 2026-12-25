@@ -801,6 +801,14 @@ static inline unsigned int nxs_csi2_data_type_pixel_bits(unsigned int code)
 #define NXS_CAMERA_PART_CODE_FIELD_PART	4
 
 /*
+ * IdentityField: Byte offsets inside the head of the `IDENTITY` record,
+ * `IDENTITY_SIZE` bytes, which every image carries: what the block is.
+ */
+/* ASCII, NUL-padded: the block's compatible, `acme,des1`. */
+#define NXS_IDENTITY_FIELD_COMPATIBLE	24
+#define NXS_IDENTITY_FIELD_COMPATIBLE_LEN	32
+
+/*
  * ParamKind: How a commit of a parameter runs; the staged rows of one
  * commit share one kind.
  */
@@ -866,7 +874,8 @@ static inline unsigned int nxs_csi2_data_type_pixel_bits(unsigned int code)
  * `VALUES` a block's value outputs as its status program writes them;
  * `GRAPH_CONNECTIONS` the connections the solver stages between a
  * graph image's blocks, each value and law from the port that produces
- * to the port that consumes;
+ * to the port that consumes; `GRAPH_PORTS` the lanes and the lane rate
+ * of each CSI output of a graph image's blocks;
  * `PRESENTATION` how the rows read: a display unit and a decimal
  * exponent per `PARAMS` row, then a name per value of the rows that
  * carry names; `MODEL` the model asset a module personality names, its
@@ -1042,6 +1051,14 @@ static inline unsigned int nxs_csi2_data_type_pixel_bits(unsigned int code)
  */
 #define NXS_TRAILER_RECORD_GRAPH_SCHEDULES	29
 /*
+ * a graph image's CSI outputs, one `GRAPH_PORT_ROW_SIZE` row each in the
+ * `GraphPortField` layout of constants/nxs_map.yaml, `GRAPH_PORTS_MAX` at
+ * most: each output's block, its lanes, its lane rate and its port's name,
+ * as compose settled them; `nxs describe` names each, and the executor
+ * reads none
+ */
+#define NXS_TRAILER_RECORD_GRAPH_PORTS	30
+/*
  * one built-in block of the device whose own image carries it: the block's
  * description image, a `SCHEDULE` image with an empty program named by the
  * block's type, which carries its `IDENTITY`, `PORTS`, `PARAMS`,
@@ -1150,6 +1167,11 @@ static inline unsigned int nxs_csi2_data_type_pixel_bits(unsigned int code)
 #define NXS_CAMERA_PART_CODE_SIZE	5
 /* Codes the part probe of a CAMERA_MAP record names at most. */
 #define NXS_PART_CODES_MAX	8
+/*
+ * Bytes of the `IDENTITY` record, the `IdentityField` layout, which every
+ * image carries.
+ */
+#define NXS_IDENTITY_SIZE	64
 #define NXS_MODE_FLAG_DEFAULT	0x01
 #define NXS_MODE_FLAG_TRIGGERABLE	0x02
 #define NXS_FLIP_X	0x01

@@ -73,18 +73,26 @@ static u16 fake_run_ms(const struct fake_door *door)
 	return any && !door->no_run_ms ? longest + NXS_BOUND_LATENESS_MS : 0;
 }
 
+/* RUN_MS while BUSY: the ms left of the run in flight, rounded up, less the door's lateness. */
+static u16 fake_bound_left(const struct fake_door *door)
+{
+	u64 left = (door->busy_until_us - door->now_us + 999) / 1000;
+
+	return left > door->late_ms ? left - door->late_ms : 0;
+}
+
 /* The header's live cells, as a read serves them. */
 static void fake_paint(struct fake_door *door)
 {
+	bool busy = door->now_us < door->busy_until_us;
 	u8 *m = door->map;
 
-	m[NXS_MAP_REG_STATE] = door->now_us < door->busy_until_us ? NXS_MAP_STATE_BUSY :
-				door->state;
+	m[NXS_MAP_REG_STATE] = busy ? NXS_MAP_STATE_BUSY : door->state;
 	m[NXS_MAP_REG_ERROR] = door->error;
 	m[NXS_MAP_REG_APPLY_COUNT] = door->apply_count;
 	m[NXS_MAP_REG_FAULT_COUNT] = door->fault_count;
 	m[NXS_MAP_REG_DESCRIPTOR_EPOCH] = door->epoch;
-	put16(m + NXS_MAP_REG_RUN_MS, fake_run_ms(door));
+	put16(m + NXS_MAP_REG_RUN_MS, busy ? fake_bound_left(door) : fake_run_ms(door));
 	put32(m + NXS_MAP_REG_DESC_SIZE, door->desc_size);
 	put16(m + NXS_MAP_REG_DESC_PAGE, door->desc_page);
 }

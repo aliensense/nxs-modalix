@@ -1,0 +1,109 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aliensense <nxs@aliensense.com>
+Date: Sun, 6 Dec 2026 00:00:00 +0000
+Subject: [PATCH 5/5] media: dwc-mipi-csi2: stop the receiver at its last started pad's stop
+
+dwc_csi_enable_streams() and dwc_csi_disable_streams() count the
+receiver's started streams in enabled_streams, translated from source pad
+1, whatever pad is asked. A capture on pad 3, 5 or 7 counts nothing. With
+captures running on pad 1 and pad 3, the stop on pad 1 empties the count,
+so the receiver stops whole under the capture on pad 3: every IPI off,
+the D-PHY powered down and the runtime reference dropped. The later stop
+on pad 3 finds the count empty again, stops the receiver a second time
+and drops the reference a second time, "Runtime PM usage count
+underflow!". With pad 3 started first, the start on pad 1 takes a second
+reference, and only one of the two is ever dropped.
+
+Keep a mask of the source pads whose captures run. The first started
+pad's start takes the runtime reference and the last one's stop stops the
+receiver and drops it. A stop while another pad's capture runs leaves the
+receiver running, and a stop on a pad that never started drops nothing.
+
+The start stays as it is: a start that finds no stream of pad 1 counted
+starts the receiver, whichever pad asks. A start on pad 1 after one on
+pad 3 starts the running receiver again. A form that started the receiver
+once for both delivered one frame per link on the board, then CRC and PHY
+errors at every try.
+
+---
+ drivers/media/platform/simaai/dwc-mipi-csi2.c | 29 +++++++++++++++++++++--------
+ 1 file changed, 21 insertions(+), 8 deletions(-)
+
+diff --git a/drivers/media/platform/simaai/dwc-mipi-csi2.c b/drivers/media/platform/simaai/dwc-mipi-csi2.c
+--- a/drivers/media/platform/simaai/dwc-mipi-csi2.c
++++ b/drivers/media/platform/simaai/dwc-mipi-csi2.c
+@@ -522,6 +522,12 @@
+ 	/* MIPI D-PHY link frequency (Hz), used to program the PHY HS clock */
+ 	s64 link_freq;
+ 	u64 enabled_streams;
++	/*
++	 * The source pads whose captures run, one bit a pad. The receiver's
++	 * runtime reference is held while any does, and the last one's stop
++	 * stops the receiver, since a stop takes every IPI and the D-PHY.
++	 */
++	u32 enabled_pads;
+ 
+ 	/* Delay before enabling the IPI interface, from deserializer DT node */
+ 	u32 ipi_enable_delay_ms;
+@@ -1770,6 +1776,7 @@
+ 				  u64 streams_mask)
+ {
+ 	struct dwc_csi_device *csidev = sd_to_dwc_csi_device(sd);
++	bool first = !csidev->enabled_pads;
+ 	u64 sink_streams;
+ 	bool started = false;
+ 	int ret;
+@@ -1780,11 +1787,14 @@
+ 		return -EPIPE;
+ 	}
+ 
+-	if (!csidev->enabled_streams) {
++	/* The first started pad takes the runtime reference for them all. */
++	if (first) {
+ 		ret = pm_runtime_resume_and_get(csidev->dev);
+ 		if (ret < 0)
+ 			return ret;
++	}
+ 
++	if (!csidev->enabled_streams) {
+ 		ret = v4l2_ctrl_handler_setup(&csidev->ctrl_handler);
+ 		if (ret < 0)
+ 			goto err_runtime_put;
+@@ -1845,18 +1855,16 @@
+ 	}
+ 
+ 	csidev->enabled_streams |= streams_mask;
++	csidev->enabled_pads |= BIT(pad);
+ 
+ 	return 0;
+ 
+ err_stop_stream:
+-	if (started) {
++	if (started)
+ 		dwc_csi_stop_stream(csidev);
+-		pm_runtime_put(csidev->dev);
+-	}
+-	return ret;
+-
+ err_runtime_put:
+-	pm_runtime_put(csidev->dev);
++	if (first)
++		pm_runtime_put(csidev->dev);
+ 	return ret;
+ }
+ 
+@@ -1877,8 +1885,13 @@
+ 					  sink_streams);
+ 	if (ret)
+ 		return ret;
++	/* A pad that never started holds no part of the receiver. */
++	if (!(csidev->enabled_pads & BIT(pad)))
++		return 0;
+ 	csidev->enabled_streams &= ~streams_mask;
+-	if (!csidev->enabled_streams) {
++	csidev->enabled_pads &= ~BIT(pad);
++	/* The receiver runs on while another pad's capture runs. */
++	if (!csidev->enabled_pads) {
+ 		dwc_csi_stop_stream(csidev);
+ 		dwc_csi_log_counters(csidev);
+ 		pm_runtime_put(csidev->dev);

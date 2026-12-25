@@ -32,7 +32,10 @@
  * writes COMMIT 1 and sends nothing for RUN_MS. Then it reads STATE once;
  * BUSY then is the device's failure. A RUN_MS of 0 for a marked set is the
  * device's failure too. That, and a staging write the bus cut, end with
- * COMMIT 2, which discards the marked set.
+ * COMMIT 2, which discards the marked set. A stream gate off that finds
+ * the door BUSY waits once the bound left of the run, which RUN_MS reads
+ * while BUSY, at most NXS_CORE_BUSY_WAIT_MAX_MS, and reads STATE again. A
+ * door still BUSY then answers -EBUSY.
  * Every transfer is one try: the device answers outside its bound, so a
  * NAK is a silent address or a fault. The core commits only while the
  * adapter has a capture session open on the link (nxs_csi2_core_session). A
@@ -98,6 +101,13 @@ static_assert(NXS_RELEASE_PART(NXS_RELEASE_VALUE, 0) == NXS_CORE_LAYOUT_MAJOR &&
 #define NXS_CORE_IDLE_LEN	(NXS_MAP_REG_DESCRIPTOR_EPOCH + 1 - NXS_MAP_REG_STATE)
 #define NXS_CORE_VERDICT_LEN	(NXS_MAP_REG_FAULT_COUNT + 1 - NXS_MAP_REG_STATE)
 #define NXS_CORE_AT(reg)	((reg) - NXS_MAP_REG_STATE)
+/*
+ * The longest a gate off waits out another committer's run, whatever bound
+ * left RUN_MS states, up to 65535 ms. A stream stop runs under the capture
+ * pipeline's locks, so another capture's start or stop on the same receiver
+ * waits behind it. The map header states no longest run a host may take.
+ */
+#define NXS_CORE_BUSY_WAIT_MAX_MS	1024
 /* The description reads it whole, at most this many pages. */
 #define NXS_CORE_DESC_MAX	(16 * NXS_DESC_PAGE_SIZE)
 /* Reads of a description that moved under them before the core gives up. */
@@ -300,6 +310,8 @@ struct nxs_core_window {
 	bool marked;
 	/* RUN_MS read 0 for a marked set. */
 	bool unpainted;
+	/* RUN_MS at a first read that found BUSY: the bound left of the run in flight. */
+	u16 busy_ms;
 	/* The COMMIT write's bus error, 0 when it went out whole. */
 	int cut;
 	/* The verdict was read. */
@@ -315,7 +327,8 @@ struct nxs_core_window {
  * A commit's first read: STATE and DESCRIPTOR_EPOCH in one header read, into
  * the window's idle from STATE on. A COMMIT written while BUSY or INERT is
  * ignored, and an epoch that moved since the rows were read renumbers them.
- * A door under a run in flight returns -EBUSY, one that reads INERT
+ * A door under a run in flight returns -EBUSY with the bound left of the
+ * run in @win->busy_ms, one that reads INERT
  * NXS_CSI2_INERT and one whose description moved -ESTALE. The wire is idle
  * when the core reads, so a STATE outside the four is the device's fault,
  * never a torn read.
@@ -331,8 +344,10 @@ static int nxs_core_window_open(struct nxs_core_window *win)
 		return err;
 	if (idle[0] > NXS_MAP_STATE_FAULT)
 		return -EBADMSG;
-	if (idle[0] == NXS_MAP_STATE_BUSY)
+	if (idle[0] == NXS_MAP_STATE_BUSY) {
+		win->busy_ms = nxs_le16(idle + NXS_CORE_AT(NXS_MAP_REG_RUN_MS));
 		return -EBUSY;
+	}
 	if (idle[0] == NXS_MAP_STATE_INERT)
 		return NXS_CSI2_INERT;
 	if (idle[NXS_CORE_AT(NXS_MAP_REG_DESCRIPTOR_EPOCH)] != win->epoch)
@@ -354,6 +369,15 @@ static void nxs_core_discard(struct i2c_client *client, u16 addr, const char *wh
 				     what, err);
 }
 
+/* A sleep of @ms, the caller's context being one that may sleep. */
+static void nxs_core_sleep_ms(u16 ms)
+{
+	if (ms >= 20)
+		msleep(ms);
+	else if (ms)
+		usleep_range(ms * 1000, ms * 1000 + 200);
+}
+
 /*
  * The window after a COMMIT, the bus held: the host sends nothing for
  * @wait_ms, then reads STATE once at @addr, with ERROR and the counts in the
@@ -362,10 +386,7 @@ static void nxs_core_discard(struct i2c_client *client, u16 addr, const char *wh
  */
 static int nxs_core_settle(struct i2c_client *client, u16 addr, u16 wait_ms, u8 *verdict)
 {
-	if (wait_ms >= 20)
-		msleep(wait_ms);
-	else if (wait_ms)
-		usleep_range(wait_ms * 1000, wait_ms * 1000 + 200);
+	nxs_core_sleep_ms(wait_ms);
 
 	return nxs_core_xfer(client, addr, true, NXS_MAP_REG_STATE, NULL, 0, verdict,
 			     NXS_CORE_VERDICT_LEN);
@@ -635,10 +656,13 @@ static int nxs_core_verdict(struct device *dev, const char *what, const u8 *verd
  * set takes a value now, NXS_CSI2_INERT when the door has not configured its
  * sensor and nothing was written, -ESTALE when its description moved since
  * the core read it, -EPROTO for a RUN_MS of 0, and -EBUSY under a run in
- * flight or BUSY past the painted time.
+ * flight or BUSY past the painted time. With @wait_run, a run in flight at
+ * the first read is waited out once, outside the bus lock, for the bound
+ * left that RUN_MS reads while BUSY, at most NXS_CORE_BUSY_WAIT_MAX_MS, and
+ * the window opens again: -EBUSY then is a door still BUSY.
  */
 static int nxs_core_commit_one(struct nxs_csi2_core *core, const struct nxs_csi2_rows *rows,
-			       const char *what)
+			       const char *what, bool wait_run)
 {
 	struct device *dev = &core->client->dev;
 	struct nxs_core_own own = {
@@ -658,6 +682,16 @@ static int nxs_core_commit_one(struct nxs_csi2_core *core, const struct nxs_csi2
 	if (find_first_bit(rows->bits, core->param_count) >= core->param_count)
 		return 0;
 	err = nxs_core_window(&own.win);
+	if (err == -EBUSY && !own.win.opened && wait_run) {
+		u16 stated = own.win.busy_ms;
+		u16 wait = min_t(u16, stated, NXS_CORE_BUSY_WAIT_MAX_MS);
+
+		nxs_core_sleep_ms(wait);
+		err = nxs_core_window(&own.win);
+		if (err == -EBUSY && !own.win.opened)
+			dev_warn_ratelimited(dev, "%s: the door stayed busy after a wait of %u ms, its run stating %u ms\n",
+					     what, wait, stated);
+	}
 	if (!own.win.opened) {
 		if (err == -ESTALE)
 			dev_info_ratelimited(dev, "%s: the description moved since it was read: reading it again at the next session\n",
@@ -1362,14 +1396,83 @@ const struct nxs_csi2_mode *nxs_csi2_core_check_tree_mode(const struct nxs_csi2_
 }
 EXPORT_SYMBOL_GPL(nxs_csi2_core_check_tree_mode);
 
-/* The tree's mode count against the map's: the pool's count differs by design, so it is logged. */
-void nxs_csi2_core_check_tree_count(const struct nxs_csi2_core *core, unsigned int tree_modes)
+static_assert(NXS_MODE_TABLE_MAX <= 32, "a u32 holds one bit per map mode");
+
+/*
+ * The camera map's modes no device-tree mode reaches, in one line. @reached
+ * holds bit i for each map mode i a tree mode maps to, as
+ * nxs_csi2_core_check_tree_mode returns it. No session can select a mode left
+ * out, so it is named by value, size and depth. Nothing is logged when the
+ * tree reaches every mode.
+ */
+void nxs_csi2_core_check_tree_reach(const struct nxs_csi2_core *core, u32 reached)
 {
-	if (tree_modes != core->mode_count)
-		dev_info(&core->client->dev, "the device tree names %u modes, the camera map serves %u\n",
-			 tree_modes, core->mode_count);
+	/* One name with its separator, "255 (65535x65535 at 255 bits), ", is 31 bytes. */
+	char names[NXS_MODE_TABLE_MAX * 32];
+	unsigned int i, unreached = 0;
+	size_t len = 0;
+
+	for (i = 0; i < core->mode_count; i++) {
+		const struct nxs_csi2_mode *mode = &core->modes[i];
+
+		if (reached & BIT(i))
+			continue;
+		len += snprintf(names + len, sizeof(names) - len, "%s%u (%ux%u at %u bits)",
+				unreached ? ", " : "", mode->value, mode->width, mode->height,
+				mode->bit_depth);
+		unreached++;
+	}
+	if (unreached)
+		dev_info(&core->client->dev, "no device-tree mode reaches camera map mode%s %s\n",
+			 unreached > 1 ? "s" : "", names);
 }
-EXPORT_SYMBOL_GPL(nxs_csi2_core_check_tree_count);
+EXPORT_SYMBOL_GPL(nxs_csi2_core_check_tree_reach);
+
+/*
+ * Whether a device-tree mode is one of this door's camera. @cameras is the
+ * mode node's list of the cameras it belongs to, a semicolon after each. Two
+ * cameras of one port may serve one size at one depth, so the names tell
+ * them apart. A node that names none and a door that names none take every
+ * mode.
+ */
+bool nxs_csi2_core_owns_tree_mode(const struct nxs_csi2_core *core, const char *cameras)
+{
+	size_t len = strlen(core->camera);
+
+	if (!len || !cameras || !cameras[0])
+		return true;
+	while (cameras[0]) {
+		size_t name = strcspn(cameras, ";");
+
+		if (name == len && !strncmp(cameras, core->camera, len))
+			return true;
+		cameras += name + (cameras[name] == ';');
+	}
+
+	return false;
+}
+EXPORT_SYMBOL_GPL(nxs_csi2_core_owns_tree_mode);
+
+/*
+ * A session on device-tree mode @i of another camera, @cameras. The capture
+ * stack paces the session by that mode's rates and line length, which are
+ * not this camera's. @own is the camera's own mode of the same size and
+ * depth, -1 for none.
+ */
+void nxs_csi2_core_warn_foreign_mode(const struct nxs_csi2_core *core, unsigned int i,
+				     const char *cameras, int own)
+{
+	struct device *dev = &core->client->dev;
+	int name = strcspn(cameras, ";");
+
+	if (own >= 0)
+		dev_warn(dev, "mode%u is %.*s's, and this door serves %s: its rates and its line length are not this camera's, ask for mode%d\n",
+			 i, name, cameras, core->camera, own);
+	else
+		dev_warn(dev, "mode%u is %.*s's, and this door serves %s: its rates and its line length are not this camera's, and the device tree has no mode of this size for it\n",
+			 i, name, cameras, core->camera);
+}
+EXPORT_SYMBOL_GPL(nxs_csi2_core_warn_foreign_mode);
 
 /* ---- the ranges and the values in effect ----------------------------- */
 
@@ -1733,7 +1836,7 @@ int nxs_csi2_core_commit(struct nxs_csi2_core *core, const struct nxs_csi2_rows 
 		for_each_set_bit(i, left.bits, core->param_count)
 			if (core->rows[i].kind == kind)
 				__set_bit(i, sub.bits);
-		err = nxs_core_commit_one(core, &sub, what);
+		err = nxs_core_commit_one(core, &sub, what, false);
 		if (err == NXS_CSI2_INERT) {
 			bitmap_or(core->held.bits, core->held.bits, left.bits, NXS_ROW_CAPACITY_MAX);
 			return NXS_CSI2_INERT;
@@ -1860,7 +1963,10 @@ EXPORT_SYMBOL_GPL(nxs_csi2_core_changed);
 /*
  * The stream gate: a GATE commit of the STREAM row, which starts or parks
  * the sensor. 0 when the map serves no such row, NXS_CSI2_INERT when it
- * has not configured its sensor; the gate is never held.
+ * has not configured its sensor; the gate is never held. A gate off that
+ * finds another committer's run in flight waits it out once, at most
+ * NXS_CORE_BUSY_WAIT_MAX_MS, so a stream stop leaves no sensor streaming
+ * behind the run. A door still BUSY then answers -EBUSY.
  */
 int nxs_csi2_core_gate(struct nxs_csi2_core *core, bool on)
 {
@@ -1872,7 +1978,7 @@ int nxs_csi2_core_gate(struct nxs_csi2_core *core, bool on)
 	core->rows[i].staged = on;
 	nxs_csi2_rows_add(&rows, i);
 
-	return nxs_core_commit_one(core, &rows, on ? "stream on" : "stream off");
+	return nxs_core_commit_one(core, &rows, on ? "stream on" : "stream off", !on);
 }
 EXPORT_SYMBOL_GPL(nxs_csi2_core_gate);
 
@@ -1922,7 +2028,7 @@ int nxs_csi2_core_run_mode(struct nxs_csi2_core *core, const struct nxs_csi2_mod
 	core->rows[i].staged = mode->value;
 	nxs_csi2_rows_add(&rows, i);
 
-	return nxs_core_commit_one(core, &rows, "mode");
+	return nxs_core_commit_one(core, &rows, "mode", false);
 }
 EXPORT_SYMBOL_GPL(nxs_csi2_core_run_mode);
 
@@ -2601,8 +2707,8 @@ static int nxs_core_take_list(struct nxs_csi2_core *core, const u8 *rec, size_t 
 /*
  * One trailer from *@pos: a count byte, then records of a type byte, a u16
  * LE length and the bytes. Its PARAMS rows count into @rows. The camera
- * trailer, @camera not NULL, gives the core its PARAMS rows and the mode
- * table of its CAMERA_MAP record. With @lists the pass takes the
+ * trailer, @camera not NULL, gives the core its PARAMS rows, its name and
+ * the mode table of its CAMERA_MAP record. With @lists the pass takes the
  * ROW_VALUES records alone, since a list may come before the PARAMS
  * record of its row.
  */
@@ -2635,6 +2741,9 @@ static int nxs_core_parse_trailer(struct nxs_csi2_core *core, const u8 **pos, co
 			*rows += len / NXS_ROW_SIZE;
 			if (camera)
 				err = nxs_core_take_rows(core, p, len);
+		} else if (camera && type == NXS_TRAILER_RECORD_IDENTITY && len >= NXS_IDENTITY_SIZE) {
+			memcpy(core->camera, p + NXS_IDENTITY_FIELD_COMPATIBLE,
+			       NXS_IDENTITY_FIELD_COMPATIBLE_LEN);
 		} else if (camera && type == NXS_TRAILER_RECORD_CAMERA_MAP) {
 			err = nxs_core_parse_modes(core, p, len);
 			*camera = true;

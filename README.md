@@ -1,6 +1,6 @@
 # nxs-modalix
 
-The kernel side of the NXS camera stack on a SiMa.ai Modalix. It holds the camera door modules and SiMa's kernel rebuilt with four fixes of its camera receiver. It also holds the udev rules and the camera nodes' Fast DDS profile. One branch per SiMa software release, `sima-2.1.3` for Palette 2.1.3 on eLxr 12 with kernel `6.18.3-modalix`. GPL-2.0.
+The kernel side of the NXS camera stack on a SiMa.ai Modalix. It holds the camera door modules and SiMa's kernel rebuilt with five fixes of its camera receiver. It also holds the udev rules and the camera nodes' Fast DDS profile. One branch per SiMa software release, `sima-2.1.3` for Palette 2.1.3 on eLxr 12 with kernel `6.18.3-modalix`. GPL-2.0.
 
 ## Install
 
@@ -34,11 +34,11 @@ ls output/
 
 `output/nxs-modalix_<release>_arm64.deb` is the package. `builder.sh -h` lists the stages. `build/test-kernel-slot.sh` checks the slot install on a boot partition under a temporary root.
 
-`build/test-receiver.sh` runs in the build container after the kernel stage. It checks that the patched receiver starts and stops each capture node's own camera door. It also checks that the receiver counts its streams and starts itself as SiMa's does for the same captures. `build/test-package.sh output/nxs-modalix_<release>_arm64.deb`, run as root in the build container, installs, reinstalls and removes the package on a stand-in Modalix.
+`build/test-receiver.sh` runs in the build container after the kernel stage. It checks that the patched receiver starts and stops each capture node's own camera door. It also checks that the receiver starts as SiMa's does and stops at its last running capture's stop. `build/test-package.sh output/nxs-modalix_<release>_arm64.deb`, run as root in the build container, installs, reinstalls and removes the package on a stand-in Modalix.
 
 ## Layout
 
-- `kernel/patches/`: the four fixes, each a patch on SiMa's tree with its reason. A capture node of a virtual channel past the first validates on its own stream. The capture buffers and the DMA's scratch buffer carry a guard against a block that runs past a lost frame end. A capture node sets its own channel's format. The receiver starts and stops the source's stream of each capture node's own virtual channel.
+- `kernel/patches/`: the five fixes, each a patch on SiMa's tree with its reason. A capture node of a virtual channel past the first validates on its own stream. The capture buffers and the DMA's scratch buffer carry a guard against a block that runs past a lost frame end. A capture node sets its own channel's format. The receiver starts and stops the source's stream of each capture node's own virtual channel. The receiver runs while any capture node of its port streams.
 - `nxs-csi2/`: the camera door modules' sources and build files, the DKMS package `nxs-csi2`.
 - `tests/`: the modules' user-space test against a fake camera door, `make -C tests test`.
 - `Documentation/devicetree/`: the device-tree bindings of `nxs-csi2` and `nxs-hub-route`.

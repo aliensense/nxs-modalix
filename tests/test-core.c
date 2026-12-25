@@ -183,7 +183,8 @@ static void list_record(struct desc *d, unsigned int index, const struct list_sh
 }
 
 /* A record of a type the map header does not name, between the rows and the camera map. */
-#define STRAY_TYPE	30
+#define STRAY_TYPE	(NXS_TRAILER_RECORD_VENDOR_BASE - 1)
+static u8 stray_type = STRAY_TYPE;
 /* Its length, -1 for no such record, and where its type byte sits in the description. */
 static int stray_len = -1;
 static u32 stray_at;
@@ -197,7 +198,7 @@ static void stray_record(struct desc *d)
 	int i;
 
 	stray_at = d->len;
-	rec = desc_record(d, STRAY_TYPE, stray_len);
+	rec = desc_record(d, stray_type, stray_len);
 	for (i = 0; i < stray_len; i++)
 		rec[i] = i % 3 ? 0xff : NXS_TRAILER_RECORD_PARAMS;
 }
@@ -1501,7 +1502,7 @@ static void test_status_reads_the_stream_and_the_mode_in_the_rows(void)
 
 static void test_tree_modes_against_the_map(void)
 {
-	begin("a tree mode of another camera and a rate within 0.1 fps log a note, a rate past it warns");
+	begin("a tree mode of another camera and a rate within 0.1 fps log a note, a rate past it warns, every map mode reached logs nothing");
 	ready();
 	kstub_log_clear();
 	CHECK(nxs_csi2_core_check_tree_mode(&core, 2, 2064, 1552, 10, 117028) == &core.modes[3]);
@@ -1511,11 +1512,110 @@ static void test_tree_modes_against_the_map(void)
 	CHECK(nxs_csi2_core_check_tree_mode(&core, 1, 1920, 1080, 10, 160588) == &core.modes[1]);
 	CHECK(!nxs_csi2_core_check_tree_mode(&core, 3, 4096, 2160, 10, 30000));
 	CHECK(kstub_log_holds("[info] mode3: 4096x2160 at 10 bits is in the device tree and not in the camera map"));
-	nxs_csi2_core_check_tree_count(&core, 3);
-	CHECK(kstub_log_holds("[info] the device tree names 3 modes, the camera map serves 4"));
+	nxs_csi2_core_check_tree_reach(&core, BIT(0) | BIT(1) | BIT(2) | BIT(3));
+	CHECK(!kstub_log_holds("reaches"));
 	CHECK(!kstub_log_holds("[warn]"));
 	CHECK(nxs_csi2_core_check_tree_mode(&core, 1, 1920, 1080, 10, 160589) == &core.modes[1]);
 	CHECK(kstub_log_holds("[warn] mode1: 160.589 fps in the device tree, the camera map tops at 160.488"));
+}
+
+/*
+ * The tree of a port that may boot two cameras: the IMX335's 1080p row, then
+ * the IMX900's 1080p and full RAW10 rows. The adapter collects the map modes
+ * the tree's modes land on, as nxs-csi2-tegra.c does.
+ */
+static void test_unreached_map_modes_are_named(void)
+{
+	static const struct {
+		u32 width, height;
+		u8 bit_depth;
+		u64 fps_milli;
+	} tree[] = {
+		{1920, 1080, 10, 59840},
+		{1920, 1080, 10, 141793},
+		{2064, 1552, 10, 100233},
+	};
+	const struct nxs_csi2_mode *mode;
+	u32 reached = 0;
+	unsigned int i;
+
+	begin("a tree that reaches map modes 1 and 3 names modes 0 and 2 by value, size and depth in one line");
+	ready();
+	kstub_log_clear();
+	for (i = 0; i < ARRAY_SIZE(tree); i++) {
+		mode = nxs_csi2_core_check_tree_mode(&core, i, tree[i].width, tree[i].height,
+						     tree[i].bit_depth, tree[i].fps_milli);
+		CHECK(mode);
+		if (mode)
+			reached |= BIT(mode - core.modes);
+	}
+	CHECK(reached == (BIT(1) | BIT(3)));
+	nxs_csi2_core_check_tree_reach(&core, reached);
+	CHECK(kstub_log_holds("[info] no device-tree mode reaches camera map modes 0 (1032x776 at 10 bits), 2 (2064x1552 at 12 bits)\n"));
+	CHECK(!kstub_log_holds("[warn]"));
+	kstub_log_clear();
+	nxs_csi2_core_check_tree_reach(&core, reached | BIT(2));
+	CHECK(kstub_log_holds("[info] no device-tree mode reaches camera map mode 0 (1032x776 at 10 bits)\n"));
+}
+
+/* The door of ready() with its camera's name in the IDENTITY record, none for @name NULL. */
+static void ready_camera(const char *name)
+{
+	serve(0x1000, 256, 0, 0, false);
+	if (name)
+		strncpy((char *)d1.buf + 4 + NXS_IDENTITY_FIELD_COMPATIBLE, name,
+			NXS_IDENTITY_FIELD_COMPATIBLE_LEN);
+	CHECK(d1.buf[1] == NXS_TRAILER_RECORD_IDENTITY);
+	CHECK(nxs_csi2_core_init(&core, &door.client) == 0);
+	kstub_log_clear();
+}
+
+/*
+ * Rig 01's tree: the IMX335's 1080p row stands before the IMX900's, and both
+ * have the size and the depth of the IMX900's own mode.
+ */
+static void test_a_tree_mode_belongs_to_the_camera_it_names(void)
+{
+	begin("a tree mode that names another camera is that camera's, whatever its size");
+	ready_camera("framos,imx900");
+	CHECK(!strcmp(core.camera, "framos,imx900"));
+	CHECK(!nxs_csi2_core_owns_tree_mode(&core, "framos,imx335;"));
+	CHECK(nxs_csi2_core_owns_tree_mode(&core, "framos,imx900;"));
+	CHECK(nxs_csi2_core_owns_tree_mode(&core, "framos,imx335;framos,imx900;"));
+	CHECK(nxs_csi2_core_owns_tree_mode(&core, "framos,imx335;framos,imx900"));
+	begin("a name that only begins or ends as the camera's is another camera's");
+	CHECK(!nxs_csi2_core_owns_tree_mode(&core, "framos,imx900c;"));
+	CHECK(!nxs_csi2_core_owns_tree_mode(&core, "aframos,imx900;"));
+	begin("a tree mode that names no camera is every camera's, and a door that names none takes every mode");
+	CHECK(nxs_csi2_core_owns_tree_mode(&core, NULL));
+	CHECK(nxs_csi2_core_owns_tree_mode(&core, ""));
+	ready_camera(NULL);
+	CHECK(!core.camera[0]);
+	CHECK(nxs_csi2_core_owns_tree_mode(&core, "framos,imx335;"));
+	begin("a name that fills its field ends within it");
+	ready_camera("acme,a-camera-with-32-characters");
+	CHECK(strlen(core.camera) == NXS_IDENTITY_FIELD_COMPATIBLE_LEN);
+	CHECK(nxs_csi2_core_owns_tree_mode(&core, "acme,a-camera-with-32-characters;"));
+	begin("an identity shorter than its record, the description's last bytes, is read by no name");
+	stray_type = NXS_TRAILER_RECORD_IDENTITY;
+	stray_len = NXS_IDENTITY_FIELD_COMPATIBLE + 13;
+	stray_last = true;
+	ready_camera("framos,imx900");
+	stray_type = STRAY_TYPE;
+	stray_len = -1;
+	stray_last = false;
+	CHECK(!strcmp(core.camera, "framos,imx900"));
+}
+
+static void test_a_session_on_another_cameras_mode_is_warned_of(void)
+{
+	begin("a session on another camera's mode is warned of by both names and by the mode to ask for");
+	ready_camera("framos,imx900");
+	nxs_csi2_core_warn_foreign_mode(&core, 0, "framos,imx335;", 1);
+	CHECK(kstub_log_holds("[warn] mode0 is framos,imx335's, and this door serves framos,imx900: its rates and its line length are not this camera's, ask for mode1\n"));
+	kstub_log_clear();
+	nxs_csi2_core_warn_foreign_mode(&core, 0, "framos,imx335;", -1);
+	CHECK(kstub_log_holds("[warn] mode0 is framos,imx335's, and this door serves framos,imx900: its rates and its line length are not this camera's, and the device tree has no mode of this size for it\n"));
 }
 
 /* ---- the controls ------------------------------------------------------ */
@@ -2818,6 +2918,148 @@ static void test_a_stop_that_arrives_in_an_asked_window_gates_after_it(void)
 	check_lock();
 }
 
+/* A probed NXS Pod's camera door, streaming, with another committer's run of @run_ms just begun. */
+static u64 stream_into_a_run(unsigned int run_ms)
+{
+	serve(0x1000, 256, 0, 0, false);
+	door.map[NXS_MAP_REG_MODULE_KIND] = NXS_MODULE_KIND_POD;
+	CHECK(adapter_probe(&door.client) == 0);
+	CHECK(adapter_s_stream(&door.client, true) == 0 && fake_door_cell(&door, 0, 4) == 1);
+	door.busy_until_us = door.now_us + (u64)run_ms * 1000;
+	fake_door_clear_log(&door);
+
+	return door.busy_until_us;
+}
+
+static void test_a_stream_stop_at_a_busy_door_waits_the_run_out(void)
+{
+	u64 until;
+
+	begin("a stream stop at a door in another committer's run waits it out once, then gates");
+	until = stream_into_a_run(100);
+	CHECK(adapter_s_stream(&door.client, false) == 0);
+	CHECK(!adapter_streaming(&door.client) && fake_door_cell(&door, 0, 4) == 0);
+	/* STATE read BUSY with RUN_MS 100; the next STATE read comes at the run's end. */
+	CHECK(door.log_count > 2 && door.log[0].read && door.log[0].reg == NXS_MAP_REG_STATE);
+	CHECK(door.log[1].read && door.log[1].reg == NXS_MAP_REG_STATE);
+	CHECK(door.log[1].at_us >= until && door.log[1].at_us < until + 1000);
+	CHECK(door.fault_count == 0 && door.commit_count == 1 &&
+	      door.commits[0] == NXS_COMMIT_APPLY);
+	CHECK(!adapter_lock(&door.client)->holder);
+	adapter_remove(&door.client);
+	check_lock();
+}
+
+static void test_a_stream_stop_at_a_door_busy_past_its_stated_run_fails(void)
+{
+	u64 until;
+
+	begin("a stream stop at a door BUSY past the run it stated answers EBUSY, nothing written");
+	until = stream_into_a_run(100);
+	/* RUN_MS reads 60 where 100 ms are left: the door runs past what it states. */
+	door.late_ms = 40;
+	kstub_log_clear();
+	CHECK(adapter_s_stream(&door.client, false) == -EBUSY);
+	CHECK(fake_door_cell(&door, 0, 4) == 1 && door.commit_count == 0);
+	/* The two STATE reads 60 ms apart, and no third. */
+	CHECK(door.log_count == 2 && door.log[1].read && door.log[1].reg == NXS_MAP_REG_STATE);
+	CHECK(door.log[1].at_us - door.log[0].at_us == 60000 && door.log[1].at_us < until);
+	CHECK(kstub_log_holds("stream off: the door stayed busy after a wait of 60 ms, its run stating 60 ms"));
+	CHECK(!adapter_lock(&door.client)->holder);
+	adapter_remove(&door.client);
+	check_lock();
+}
+
+static void test_a_stream_stop_waits_no_longer_than_its_bound(void)
+{
+	begin("a stream stop at a door that states a run past the bound waits the bound alone");
+	stream_into_a_run(4096);
+	kstub_log_clear();
+	CHECK(adapter_s_stream(&door.client, false) == -EBUSY);
+	CHECK(door.log_count == 2 && door.log[1].read && door.log[1].reg == NXS_MAP_REG_STATE);
+	CHECK(door.log[1].at_us - door.log[0].at_us == 1024000);
+	CHECK(kstub_log_holds("stream off: the door stayed busy after a wait of 1024 ms, its run stating 4096 ms"));
+	CHECK(fake_door_cell(&door, 0, 4) == 1 && door.commit_count == 0);
+	CHECK(!adapter_lock(&door.client)->holder);
+	adapter_remove(&door.client);
+	check_lock();
+}
+
+/*
+ * A stop that fails at the gate leaves the sensor streaming and the node
+ * stopped, as the subdev core marks it. The next start gates the sensor on
+ * and its stop gates it off.
+ */
+static void test_a_failed_stream_stop_leaves_the_next_start_and_stop_whole(void)
+{
+	begin("after a stream stop that failed at a busy door, the next start and stop gate the sensor");
+	stream_into_a_run(4096);
+	CHECK(adapter_s_stream(&door.client, false) == -EBUSY);
+	CHECK(!adapter_streaming(&door.client) && fake_door_cell(&door, 0, 4) == 1);
+	door.busy_until_us = 0;
+	fake_door_clear_log(&door);
+	CHECK(adapter_s_stream(&door.client, true) == 0);
+	CHECK(adapter_streaming(&door.client) && fake_door_cell(&door, 0, 4) == 1);
+	CHECK(adapter_s_stream(&door.client, false) == 0);
+	CHECK(!adapter_streaming(&door.client) && fake_door_cell(&door, 0, 4) == 0);
+	CHECK(door.fault_count == 0 && door.commit_count == 2);
+	adapter_remove(&door.client);
+	check_lock();
+}
+
+/* No write, no commit and no sleep since the clock read @at_us and the log was cleared. */
+static bool answered_at_once(u64 at_us)
+{
+	unsigned int i;
+
+	for (i = 0; i < door.log_count; i++)
+		if (!door.log[i].read)
+			return false;
+
+	return door.now_us == at_us && door.commit_count == 0;
+}
+
+static void test_a_stream_start_at_a_busy_door_answers_at_once(void)
+{
+	u64 at;
+
+	begin("a stream start at a door in another committer's run answers EBUSY at once");
+	serve(0x1000, 256, 0, 0, false);
+	door.map[NXS_MAP_REG_MODULE_KIND] = NXS_MODULE_KIND_POD;
+	CHECK(adapter_probe(&door.client) == 0);
+	door.busy_until_us = door.now_us + 100000;
+	fake_door_clear_log(&door);
+	at = door.now_us;
+	CHECK(adapter_s_stream(&door.client, true) == -EBUSY);
+	CHECK(answered_at_once(at));
+	CHECK(!adapter_streaming(&door.client) && fake_door_cell(&door, 0, 4) == 0);
+	CHECK(!adapter_lock(&door.client)->holder);
+	adapter_remove(&door.client);
+	check_lock();
+}
+
+static void test_a_mode_run_at_a_busy_door_answers_at_once(void)
+{
+	u64 at;
+
+	begin("a mode run at a door in another committer's run answers EBUSY at once");
+	ready();
+	door.busy_until_us = door.now_us + 100000;
+	at = door.now_us;
+	CHECK(nxs_csi2_core_run_mode(&core, nxs_csi2_core_find_mode(&core, 2)) == -EBUSY);
+	CHECK(answered_at_once(at) && fake_door_cell(&door, 0, 5) == 0);
+	check_lock();
+
+	begin("a mode run's park of a streaming sensor at a busy door waits the run out");
+	ready();
+	fake_door_row(&door, 4, NXS_PARAM_KIND_GATE, 1, 0, 1, 1);
+	door.busy_until_us = door.now_us + 100000;
+	CHECK(nxs_csi2_core_run_mode(&core, nxs_csi2_core_find_mode(&core, 2)) == 0);
+	CHECK(door.commit_count == 2 && door.now_us >= door.busy_until_us);
+	CHECK(fake_door_cell(&door, 0, 4) == 0 && fake_door_cell(&door, 0, 5) == 2);
+	check_lock();
+}
+
 static void test_a_gain_another_committer_committed_reads_at_the_nodes_control(void)
 {
 	static const struct nxs_door_row gain[] = { { .index = 2, .value = 1200 } };
@@ -4069,6 +4311,9 @@ int main(int argc, char **argv)
 	test_mode_run_while_streaming();
 	test_status_reads_the_stream_and_the_mode_in_the_rows();
 	test_tree_modes_against_the_map();
+	test_unreached_map_modes_are_named();
+	test_a_tree_mode_belongs_to_the_camera_it_names();
+	test_a_session_on_another_cameras_mode_is_warned_of();
 	test_controls_follow_their_rows_by_name();
 	test_controls_follow_a_standard_row_by_its_id();
 	test_controls_refuse_a_row_of_another_shape();
@@ -4106,6 +4351,12 @@ int main(int argc, char **argv)
 	test_a_window_at_a_moved_epoch_reads_no_row_again();
 	test_a_gain_another_committer_committed_reads_at_the_nodes_control();
 	test_a_stop_that_arrives_in_an_asked_window_gates_after_it();
+	test_a_stream_stop_at_a_busy_door_waits_the_run_out();
+	test_a_stream_stop_at_a_door_busy_past_its_stated_run_fails();
+	test_a_stream_stop_waits_no_longer_than_its_bound();
+	test_a_failed_stream_stop_leaves_the_next_start_and_stop_whole();
+	test_a_stream_start_at_a_busy_door_answers_at_once();
+	test_a_mode_run_at_a_busy_door_answers_at_once();
 	test_an_adapter_that_names_the_gain_row_holds_its_value_in_effect();
 	test_an_adapter_that_names_no_row_gets_the_base_controls();
 	test_the_adapters_own_commit_sets_the_gain_in_effect();

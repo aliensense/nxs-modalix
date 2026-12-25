@@ -227,6 +227,8 @@ struct nxs_csi2_core {
 	u16 param_count;
 	/* The modes of the camera personality's CAMERA_MAP record. */
 	u8 mode_count;
+	/* The camera's name, the COMPATIBLE of its IDENTITY record, empty for a record without one. */
+	char camera[NXS_IDENTITY_FIELD_COMPATIBLE_LEN + 1];
 	/* The CELLS region's base and the door's ROW_CAPACITY. */
 	u16 cells;
 	u16 capacity;
@@ -452,7 +454,10 @@ const struct nxs_csi2_mode *nxs_csi2_core_find_mode(const struct nxs_csi2_core *
 const struct nxs_csi2_mode *nxs_csi2_core_check_tree_mode(const struct nxs_csi2_core *core,
 							  unsigned int i, u32 width, u32 height,
 							  u8 bit_depth, u64 fps_milli);
-void nxs_csi2_core_check_tree_count(const struct nxs_csi2_core *core, unsigned int tree_modes);
+void nxs_csi2_core_check_tree_reach(const struct nxs_csi2_core *core, u32 reached);
+bool nxs_csi2_core_owns_tree_mode(const struct nxs_csi2_core *core, const char *cameras);
+void nxs_csi2_core_warn_foreign_mode(const struct nxs_csi2_core *core, unsigned int i,
+				     const char *cameras, int own);
 const struct nxs_csi2_mode *nxs_csi2_core_find_geometry(const struct nxs_csi2_core *core,
 							u32 width, u32 height, u8 bit_depth);
 

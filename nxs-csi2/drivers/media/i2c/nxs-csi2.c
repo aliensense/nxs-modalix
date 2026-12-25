@@ -1611,6 +1611,13 @@ static int nxs_stream_on(struct nxs_csi2 *priv)
 	return 0;
 }
 
+/*
+ * Stream off: a GATE commit of STREAM 0. A door in another committer's run
+ * is waited out once (nxs_csi2_core_gate()), and a door still BUSY answers
+ * -EBUSY with its sensor streaming. The node reads stopped either way: the
+ * subdev core marks the stream stopped after a failed stop and calls no
+ * second stop, and the next start gates the sensor on again.
+ */
 static int nxs_stream_off(struct nxs_csi2 *priv)
 {
 	int err = priv->core.read ? nxs_csi2_core_gate(&priv->core, false) : 0;

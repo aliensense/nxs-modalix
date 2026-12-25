@@ -37,7 +37,9 @@ description: |
   one a program asks for on /dev/nxs-door. On an NXS Pod that covers
   the main door one address below the node's. The driver holds the bus from
   a window's first read to its verdict, so no other transfer lands inside
-  it. A passive node runs no window.
+  it. A stream stop that finds the door in another committer's run waits
+  once for the bound left of that run, which RUN_MS reads, at most
+  1024 ms, then gates the sensor. A passive node runs no window.
 
   A passive node is a camera whose stream reaches this host while another
   host owns the bus the map answers on, the owner of the NXS Hub's control

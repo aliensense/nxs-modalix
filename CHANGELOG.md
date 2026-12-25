@@ -9,13 +9,17 @@ A package's tag is `<release>+nxs<X.Y.Z>`, and a candidate's adds `rc<n>`. Both 
 ## [2.1.3+nxs1.4.0]
 
 ### Changed
-- The package of NXS 1.4.0 for SiMa.ai Palette 2.1.3: `nxs-modalix_2.1.3_arm64.deb`, version `2.1.3+nxs1.4.0-2`. Its release page is `2.1.3+nxs1.4.0` of `aliensense/nxs-modalix`, and a candidate's is `2.1.3+nxs1.4.0rc<n>`. The page `2.1.3` keeps the package of NXS 1.3.0.
-- The package's Debian revision is 2, and dpkg orders it above `2.1.3+nxs1.4.0-1` of the candidate `2.1.3+nxs1.4.0rc1`.
+- The package of NXS 1.4.0 for SiMa.ai Palette 2.1.3: `nxs-modalix_2.1.3_arm64.deb`, version `2.1.3+nxs1.4.0-3`. Its release page is `2.1.3+nxs1.4.0` of `aliensense/nxs-modalix`, and a candidate's is `2.1.3+nxs1.4.0rc<n>`. The page `2.1.3` keeps the package of NXS 1.3.0.
+- The package's Debian revision is 3, and dpkg orders it above `2.1.3+nxs1.4.0-1` and `-2` of the candidates `2.1.3+nxs1.4.0rc1` and `rc2`. A board that ran a candidate takes it with the next `nxs install`.
 - `nxs-csi2-map.h` is the map header of NXS 1.4.0. It differs from 1.3.0's in `NXS_VERSION` "1.4.0" and `NXS_RELEASE_VALUE` 1025, and no cell or id changes.
 - The map header names the trailer record types NXS 1.4.0 added: `BODY` 18, `DRAWING` 19 and `BUILT_IN` 31. The camera door modules read none of them.
 - The camera door modules read a camera door as the package of NXS 1.3.0 does. `nxs-csi2-core` names `layout 1.4, release 1.4.0` in its module version.
 - The camera door modules are the DKMS package `nxs-csi2` 1.4.0, with their source under `/usr/src/nxs-csi2-1.4.0/`.
-- The kernel and its four fixes, the udev rules, the Fast DDS profile and the logind drop-in are the 1.3.0 package's.
+- The udev rules, the Fast DDS profile and the logind drop-in are the 1.3.0 package's. So are the kernel's first four fixes.
+
+### Fixed
+- A stop of one link's capture leaves the other link's capture streaming. The package's kernel carries a fifth fix of the camera receiver, which runs while any capture node of its port streams. Without it, a stop of link B's capture stops the receiver under link A. Link A's own stop then logs `Runtime PM usage count underflow!`. A capture's start starts the receiver as before.
+- A stream stop at a camera door in another committer's run waits that run out, then gates the camera. The wait is the bound left that `RUN_MS` reads while `STATE` reads BUSY, at most 1024 ms, taken once. Without it, the stop answers `EBUSY` at once and leaves the camera streaming into a capture that has ended. A door still BUSY after the wait answers `EBUSY` with its camera streaming, and the driver logs `stream off: the door stayed busy after a wait of <n> ms, its run stating <m> ms`. The park of a camera left streaming waits the same way. A stream start, a control's commit and a mode's own run answer `EBUSY` at once.
 
 ## [2.1.3+nxs1.3.0] - 2026-11-18
 

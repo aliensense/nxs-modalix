@@ -17,9 +17,14 @@
  * as the kernel's v4l2_subdev_enable_streams() does.
  *
  * The patched ops start and stop each capture's own stream of the source.
- * Their count of the started streams, the receiver's own starts and stops
- * and its runtime references are SiMa's: every sequence of captures runs on
- * both, and each step leaves both in the same state.
+ * Every sequence of captures runs on both. Each step answers as SiMa's, and
+ * starts the receiver and counts the started streams as SiMa's: link B's
+ * start after link A's starts the running receiver a second time. The
+ * receiver's runtime reference is held while any capture runs, and its last
+ * capture's stop stops it and drops the reference once. SiMa's stop reads
+ * pad 1 alone, so link B's stop stops the receiver under link A. The stubs
+ * fail a start where a case asks, and every failed start leaves the
+ * reference as it found it.
  */
 
 #include <errno.h>
@@ -31,6 +36,7 @@ typedef unsigned short u16;
 typedef unsigned int u32;
 typedef unsigned long long u64;
 
+#define BIT(n) (1UL << (n))
 #define BIT_ULL(n) (1ULL << (n))
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define ENOIOCTLCMD 515
@@ -116,6 +122,8 @@ struct v4l2_subdev {
 	struct v4l2_mbus_frame_desc fd;
 	/* Its streams the receiver started, and the starts and stops it heard. */
 	u64 enabled;
+	/* Streams it refuses to start, with EIO. */
+	u64 refuse;
 	unsigned int starts;
 	unsigned int stops;
 	u64 last;
@@ -153,6 +161,8 @@ static int v4l2_subdev_enable_streams(struct v4l2_subdev *sd, u32 pad, u64 strea
 		return 0;
 	if (sd->enabled & streams_mask)
 		return -EALREADY;
+	if (sd->refuse & streams_mask)
+		return -EIO;
 	sd->enabled |= streams_mask;
 	sd->starts++;
 	sd->last = streams_mask;
@@ -200,11 +210,16 @@ struct dwc_csi_device {
 	struct v4l2_ctrl_handler ctrl_handler;
 	u16 remote_pad;
 	u64 enabled_streams;
+	u32 enabled_pads;
 	struct work_struct work;
 	int poll_state;
 	/* The receiver's own starts and stops. */
 	unsigned int hw_starts;
 	unsigned int hw_stops;
+	/* The next start fails with this, once; 0 starts. */
+	int start_err;
+	/* What the next start's poll ends in, once. */
+	int poll_result;
 };
 
 /* The patched receiver and its routing node. */
@@ -261,12 +276,17 @@ static void cancel_work_sync(struct work_struct *work)
 {
 }
 
+/* A start counts as one whether it fails or not: it has touched the receiver. */
 static int dwc_csi_start_stream(struct dwc_csi_device *csidev, struct v4l2_subdev_state *state)
 {
-	csidev->hw_starts++;
-	csidev->poll_state = DWC_POLL_SUCCESS;
+	int err = csidev->start_err;
 
-	return 0;
+	csidev->hw_starts++;
+	csidev->start_err = 0;
+	csidev->poll_state = err ? DWC_POLL_INACTIVE : csidev->poll_result;
+	csidev->poll_result = DWC_POLL_SUCCESS;
+
+	return err;
 }
 
 static void dwc_csi_stop_stream(struct dwc_csi_device *csidev)
@@ -323,9 +343,12 @@ static void fresh_route(struct v4l2_subdev *sd, bool frame_desc)
 static void fresh_receiver(struct dwc_csi_device *csidev)
 {
 	csidev->enabled_streams = 0;
+	csidev->enabled_pads = 0;
 	csidev->poll_state = DWC_POLL_INACTIVE;
 	csidev->hw_starts = 0;
 	csidev->hw_stops = 0;
+	csidev->start_err = 0;
+	csidev->poll_result = DWC_POLL_SUCCESS;
 	csidev->dev->pm_gets = 0;
 	csidev->dev->pm_puts = 0;
 }
@@ -351,6 +374,7 @@ static void test_link_a_starts_and_stops_its_own_stream(void)
 	CHECK(dwc_csi_disable_streams(NULL, &state, PAD(1), STREAM(1)) == 0);
 	CHECK(route.stops == 1 && route.last == BIT_ULL(1) && route.enabled == 0);
 	CHECK(csi.hw_starts == 1 && csi.hw_stops == 1);
+	CHECK(dev.pm_gets == 1 && dev.pm_puts == 1);
 }
 
 static void test_link_b_starts_and_stops_its_own_stream(void)
@@ -374,13 +398,18 @@ struct step {
 #define STOP_A { false, 1 }
 #define STOP_B { false, 0 }
 
-/* What a step leaves in a receiver: its answer, its own starts and stops, its count. */
+/*
+ * What a step leaves in a receiver: its answer, its own starts and stops,
+ * its runtime references and its count.
+ */
 struct seen {
 	int ret;
 	unsigned int hw_starts;
 	unsigned int hw_stops;
 	unsigned int pm_gets;
 	unsigned int pm_puts;
+	/* The references taken and not put, below 0 for a put too many. */
+	int held;
 	u64 enabled_streams;
 };
 
@@ -404,33 +433,40 @@ static struct seen run_step(struct dwc_csi_device *csidev, bool vendor, const st
 	seen.hw_stops = csidev->hw_stops;
 	seen.pm_gets = csidev->dev->pm_gets;
 	seen.pm_puts = csidev->dev->pm_puts;
+	seen.held = (int)seen.pm_gets - (int)seen.pm_puts;
 	seen.enabled_streams = csidev->enabled_streams;
 
 	return seen;
 }
 
-/* A value of the patched receiver beside SiMa's, after step @at of the sequence. */
-#define SAME(what, got, want) do { \
-	long long ours_ = (got), sima_ = (want); \
-	if (ours_ != sima_) { \
+/* A value of the patched receiver after step @at of the sequence, beside @whose. */
+#define AFTER_STEP(what, got, want, whose) do { \
+	long long ours_ = (got), want_ = (want); \
+	if (ours_ != want_) { \
 		fprintf(stderr, "FAIL %s: %s:%d: pass %u, step %u, %s link %c: ", \
 			current, __FILE__, __LINE__, pass + 1, at + 1, \
 			steps[at].start ? "start" : "stop", steps[at].vc ? 'A' : 'B'); \
-		fprintf(stderr, "%s %lld, SiMa's %lld\n", what, ours_, sima_); \
+		fprintf(stderr, "%s %lld, %s %lld\n", what, ours_, whose, want_); \
 		failures++; \
 	} \
 } while (0)
 
+#define SAME(what, got, want) AFTER_STEP(what, got, want, "SiMa's")
+#define BY_LINKS(what, got, want) AFTER_STEP(what, got, want, "by the running links")
+
 /*
  * A sequence of capture starts and stops on the patched receiver and on
  * SiMa's, twice over, as a port brought down and up inside one boot. Each
- * step leaves the patched receiver's answer, its own starts and stops, its
- * runtime references and its count as SiMa's. The patched receiver's routing
- * node hears each link's start and each link's stop once, when it is asked.
+ * step leaves the patched receiver's answer, its own starts and its count
+ * of started streams as SiMa's. It holds one runtime reference while any
+ * link runs and none after, and it stops and puts the reference each time
+ * its last running link stops. The patched receiver's routing node hears
+ * each link's start and each link's stop once, when it is asked.
  */
 static void run_sequence(const char *name, const struct step *steps, unsigned int count)
 {
 	unsigned int starts[2] = { 0, 0 }, stops[2] = { 0, 0 };
+	unsigned int lasts = 0;
 	unsigned int pass, at;
 	u64 running = 0;
 
@@ -443,9 +479,6 @@ static void run_sequence(const char *name, const struct step *steps, unsigned in
 
 			SAME("it answers", ours.ret, sima.ret);
 			SAME("the receiver's starts", ours.hw_starts, sima.hw_starts);
-			SAME("the receiver's stops", ours.hw_stops, sima.hw_stops);
-			SAME("the runtime references taken", ours.pm_gets, sima.pm_gets);
-			SAME("the runtime references put", ours.pm_puts, sima.pm_puts);
 			SAME("the mask of counted streams", ours.enabled_streams,
 			     sima.enabled_streams);
 			if (step->start) {
@@ -454,7 +487,11 @@ static void run_sequence(const char *name, const struct step *steps, unsigned in
 			} else {
 				stops[step->vc]++;
 				running &= ~BIT_ULL(step->vc);
+				lasts += !running;
 			}
+			BY_LINKS("the receiver's stops", ours.hw_stops, lasts);
+			BY_LINKS("the runtime references held", ours.held, running ? 1 : 0);
+			BY_LINKS("the runtime references put", ours.pm_puts, lasts);
 			CHECK(route.enabled == running);
 			CHECK(route.starts_of[0] == starts[0] && route.starts_of[1] == starts[1]);
 			CHECK(route.stops_of[0] == stops[0] && route.stops_of[1] == stops[1]);
@@ -468,7 +505,7 @@ static void run_sequence(const char *name, const struct step *steps, unsigned in
 	run_sequence(name, steps, ARRAY_SIZE(steps)); \
 } while (0)
 
-static void test_two_links_count_and_start_the_receiver_as_shipped(void)
+static void test_two_links_start_as_shipped_and_stop_the_receiver_at_the_last(void)
 {
 	RUN_SEQUENCE("link A starts, then link B, and A stops first",
 		     START_A, START_B, STOP_A, STOP_B);
@@ -484,6 +521,147 @@ static void test_two_links_count_and_start_the_receiver_as_shipped(void)
 		     START_B, STOP_B, START_A, STOP_A);
 	RUN_SEQUENCE("link A alone", START_A, STOP_A);
 	RUN_SEQUENCE("link B alone", START_B, STOP_B);
+}
+
+/* The step @what on the patched receiver alone. */
+#define STEP(what) run_step(&csi, false, &(const struct step)what)
+
+static void test_a_second_capture_starts_the_receiver_again_as_shipped(void)
+{
+	struct seen seen;
+
+	begin("link A starts, then link B: B's start starts the receiver a second time", true);
+	seen = STEP(START_A);
+	CHECK(seen.ret == 0 && seen.hw_starts == 1 && seen.held == 1);
+	seen = STEP(START_B);
+	CHECK(seen.ret == 0 && route.enabled == (BIT_ULL(0) | BIT_ULL(1)));
+	CHECK(seen.hw_starts == 2 && seen.hw_stops == 0);
+	CHECK(seen.held == 1);
+	seen = STEP(STOP_B);
+	CHECK(seen.ret == 0 && route.enabled == BIT_ULL(1));
+	CHECK(seen.hw_stops == 0 && seen.held == 1);
+	seen = STEP(STOP_A);
+	CHECK(seen.ret == 0 && route.enabled == 0);
+	CHECK(seen.hw_starts == 2 && seen.hw_stops == 1 && seen.held == 0 && seen.pm_puts == 1);
+
+	begin("link B starts, then link A: A's start leaves the running receiver as it is", true);
+	CHECK(STEP(START_B).hw_starts == 1);
+	seen = STEP(START_A);
+	CHECK(seen.ret == 0 && seen.hw_starts == 1 && seen.held == 1);
+}
+
+static void test_link_b_stopping_keeps_link_a_streaming(void)
+{
+	struct seen seen;
+
+	begin("link B stops while link A streams: the receiver runs on until link A stops", true);
+	CHECK(STEP(START_B).ret == 0);
+	CHECK(STEP(START_A).ret == 0);
+	seen = STEP(STOP_B);
+	CHECK(seen.ret == 0 && route.enabled == BIT_ULL(1));
+	CHECK(seen.hw_starts == 1 && seen.hw_stops == 0 && seen.held == 1);
+	seen = STEP(STOP_A);
+	CHECK(seen.ret == 0 && route.enabled == 0);
+	CHECK(seen.hw_starts == 1 && seen.hw_stops == 1);
+	CHECK(seen.pm_gets == 1 && seen.pm_puts == 1);
+}
+
+static void test_a_failed_first_start_puts_its_reference(void)
+{
+	struct seen seen;
+
+	begin("a first start whose receiver does not start puts the reference it took", true);
+	csi.start_err = -EIO;
+	seen = STEP(START_A);
+	CHECK(seen.ret == -EIO && seen.hw_starts == 1 && seen.hw_stops == 0);
+	CHECK(seen.held == 0 && route.enabled == 0);
+	seen = STEP(START_A);
+	CHECK(seen.ret == 0 && seen.hw_starts == 2 && seen.held == 1);
+	seen = STEP(STOP_A);
+	CHECK(seen.ret == 0 && seen.hw_stops == 1 && seen.held == 0);
+}
+
+static void test_a_failed_later_start_leaves_the_first_links_reference(void)
+{
+	struct seen seen;
+
+	begin("link B's second start of the receiver fails under link A: A keeps the reference",
+	      true);
+	CHECK(STEP(START_A).ret == 0);
+	csi.start_err = -EIO;
+	seen = STEP(START_B);
+	CHECK(seen.ret == -EIO && seen.hw_starts == 2 && seen.hw_stops == 0);
+	CHECK(seen.held == 1 && route.enabled == BIT_ULL(1));
+	seen = STEP(STOP_A);
+	CHECK(seen.ret == 0 && seen.hw_stops == 1 && seen.held == 0 && route.enabled == 0);
+
+	begin("link A's start under link B meets a source that refuses it: B keeps the reference",
+	      true);
+	CHECK(STEP(START_B).ret == 0);
+	route.refuse = BIT_ULL(1);
+	seen = STEP(START_A);
+	CHECK(seen.ret == -EIO && seen.hw_starts == 1 && seen.hw_stops == 0);
+	CHECK(seen.held == 1 && route.enabled == BIT_ULL(0));
+	seen = STEP(STOP_B);
+	CHECK(seen.ret == 0 && seen.hw_stops == 1 && seen.held == 0 && route.enabled == 0);
+}
+
+static void test_a_start_whose_poll_times_out_winds_back(void)
+{
+	struct seen seen;
+
+	begin("a first start whose poll times out stops the receiver and puts the reference", true);
+	csi.poll_result = DWC_POLL_TIMEOUT;
+	seen = STEP(START_B);
+	CHECK(seen.ret == -ETIMEDOUT && seen.hw_starts == 1 && seen.hw_stops == 1);
+	CHECK(seen.held == 0 && route.enabled == 0);
+
+	begin("link B's second start of the receiver times out under link A: A keeps the reference",
+	      true);
+	CHECK(STEP(START_A).ret == 0);
+	csi.poll_result = DWC_POLL_TIMEOUT;
+	seen = STEP(START_B);
+	CHECK(seen.ret == -ETIMEDOUT && seen.hw_starts == 2 && seen.hw_stops == 1);
+	CHECK(seen.held == 1 && route.enabled == BIT_ULL(1));
+	seen = STEP(STOP_A);
+	CHECK(seen.ret == 0 && seen.held == 0 && route.enabled == 0);
+}
+
+static void test_a_source_that_refuses_a_first_start(void)
+{
+	struct seen seen;
+
+	begin("a first start the source refuses stops the receiver and puts the reference", true);
+	route.refuse = BIT_ULL(0);
+	seen = STEP(START_B);
+	CHECK(seen.ret == -EIO && seen.hw_starts == 1 && seen.hw_stops == 1);
+	CHECK(seen.held == 0 && route.enabled == 0);
+
+	begin("a first start that finds its stream still started recovers it under one reference",
+	      true);
+	route.enabled = BIT_ULL(1);
+	seen = STEP(START_A);
+	CHECK(seen.ret == 0 && seen.hw_starts == 2 && seen.hw_stops == 1 && seen.held == 1);
+	CHECK(warnings == 1 && strstr(said, "stale enabled sensor stream"));
+	seen = STEP(STOP_A);
+	CHECK(seen.ret == 0 && seen.held == 0 && route.enabled == 0);
+}
+
+static void test_a_stop_on_a_pad_that_never_started_drops_nothing(void)
+{
+	static const struct step stop = { false, 2 };
+	struct seen seen;
+
+	begin("a stop on a pad that never started stops no receiver and drops no reference", true);
+	seen = run_step(&csi, false, &stop);
+	CHECK(seen.ret == 0 && seen.hw_stops == 0 && seen.pm_puts == 0);
+
+	begin("a stop on a pad that never started leaves link A streaming", true);
+	CHECK(STEP(START_A).ret == 0);
+	seen = run_step(&csi, false, &stop);
+	CHECK(seen.ret == 0 && seen.hw_stops == 0 && seen.held == 1);
+	seen = STEP(STOP_A);
+	CHECK(seen.ret == 0 && seen.hw_stops == 1 && seen.held == 0);
 }
 
 static void test_a_source_without_a_frame_descriptor_starts_its_one_stream(void)
@@ -505,7 +683,7 @@ static void test_a_channel_the_source_does_not_serve_starts_nothing(void)
 	ours = run_step(&csi, false, &start);
 	sima = run_step(&vendor_csi, true, &start);
 	CHECK(ours.ret == sima.ret && ours.hw_starts == sima.hw_starts);
-	CHECK(ours.enabled_streams == sima.enabled_streams);
+	CHECK(ours.enabled_streams == sima.enabled_streams && ours.held == 1);
 	CHECK(route.starts == 0);
 	CHECK(warnings == 1 && strstr(said, "virtual channel 2"));
 }
@@ -514,7 +692,14 @@ int main(void)
 {
 	test_link_a_starts_and_stops_its_own_stream();
 	test_link_b_starts_and_stops_its_own_stream();
-	test_two_links_count_and_start_the_receiver_as_shipped();
+	test_two_links_start_as_shipped_and_stop_the_receiver_at_the_last();
+	test_a_second_capture_starts_the_receiver_again_as_shipped();
+	test_link_b_stopping_keeps_link_a_streaming();
+	test_a_failed_first_start_puts_its_reference();
+	test_a_failed_later_start_leaves_the_first_links_reference();
+	test_a_start_whose_poll_times_out_winds_back();
+	test_a_source_that_refuses_a_first_start();
+	test_a_stop_on_a_pad_that_never_started_drops_nothing();
 	test_a_source_without_a_frame_descriptor_starts_its_one_stream();
 	test_a_channel_the_source_does_not_serve_starts_nothing();
 	if (failures) {
