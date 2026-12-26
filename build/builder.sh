@@ -74,7 +74,7 @@ NXS_VERSION="$(sed -n 's/^#define[[:space:]]\{1,\}NXS_VERSION[[:space:]]\{1,\}"\
 [[ -n "${NXS_VERSION}" ]] || { echo "error: ${MAP_HEADER} carries no NXS_VERSION" >&2; exit 1; }
 DRIVER_PACKAGE="$(sed -n 's/^PACKAGE_NAME="\(.*\)"$/\1/p' "${REPO_DIR}/nxs-csi2/dkms.conf")"
 DRIVER_VERSION="$(sed -n 's/^PACKAGE_VERSION="\(.*\)"$/\1/p' "${REPO_DIR}/nxs-csi2/dkms.conf")"
-DEB_REVISION="3"
+DEB_REVISION="4"
 DEB_VERSION="${SIMA_RELEASE}+nxs${NXS_VERSION}-${DEB_REVISION}"
 DEB_MAINTAINER="${DEB_MAINTAINER:-Aliensense <nxs@aliensense.com>}"
 # The modules the package builds, and where it installs them under /lib/modules/<release>/.

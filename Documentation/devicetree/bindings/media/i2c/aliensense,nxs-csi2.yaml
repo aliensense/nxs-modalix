@@ -26,7 +26,7 @@ description: |
   A camera door whose node carries aliensense,modes, the camera's declared
   mode, binds whether or not a device answers at its address, so the
   receiver's capture chain binds with the links that have a camera. Until
-  a device answers, the door reports the declared mode, offers no row
+  a device this driver reads answers, the door reports the declared mode, offers no row
   control and refuses its stream start. It reads the door once a device
   answers, and again when its description changed since, another
   personality uploaded into the device. It makes its row controls at the

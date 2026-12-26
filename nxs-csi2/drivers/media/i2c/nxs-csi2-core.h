@@ -219,6 +219,8 @@ struct nxs_csi2_core {
 	u8 fw_minor;
 	/* The release the door serves: MAJOR, MINOR and PATCH. */
 	u8 release[3];
+	/* The door's last header was of an earlier MAJOR, and the log says so. */
+	bool earlier;
 	/* DESCRIPTOR_EPOCH the description was read at; a commit runs under it. */
 	u8 epoch;
 	/* PARAM_COUNT: the rows the door serves, every personality's. */

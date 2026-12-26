@@ -21,8 +21,8 @@
 | Image banner | `Linux version 6.18.3-modalix (nxs-modalix@sima-2.1.3) (gcc (Debian 12.2.0-14+deb12u1) 12.2.0, GNU ld (GNU Binutils for Debian) 2.40) #1 SMP PREEMPT 2026-09-22 12:10:32 UTC` |
 | `Image` | 36231680 bytes, sha256 `8320105e334897dd47604f27facdb717d310a39b347149e7041a02ed36bdbec0`, the same from two pristine builds |
 | vermagic (all three modules) | `6.18.3-modalix SMP preempt mod_unload aarch64` |
-| `nxs-csi2-core.ko` sha256 | `d4c2fbabbbb376ed9a4a43bea20f0b82fb60901be41b533b5b4c997aab3fb5b8` |
-| `nxs-csi2.ko` sha256 | `8d7860db616f40753d17803b7aff74e4478f7a3bb0c2d6cccc57f3e7789ba973` |
+| `nxs-csi2-core.ko` sha256 | `d3de30fc6c70055e03ebcf9fedf0e5b2e6f4b69a5be25b963ff2dbac52c489a9` |
+| `nxs-csi2.ko` sha256 | `91679af8cb1dea054919c865fea812623bd6c7cbc040103b127ea2d0f3afb8dc` |
 | `nxs-hub-route.ko` sha256 | `357375e0848c92656abe2c26a95b8bf470c41aa3a6173e2ec02335c473cb64ae` |
 
 `builder.sh -c` prints these sums, and the release's `SHA256SUMS.txt` carries the package's.

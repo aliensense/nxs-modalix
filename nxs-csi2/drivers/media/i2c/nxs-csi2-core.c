@@ -838,9 +838,9 @@ static bool nxs_core_pod_header(struct nxs_csi2_core *core, struct nxs_csi2_door
  * door, one below, with the header's STAGED cell and capacity: the main
  * door serves the pod's own rows while its camera door does not read.
  * Returns 0, -ENODEV where no listed door serves @bus and @addr, or the
- * errno of the read, -EPROTONOSUPPORT where the read answers -ENODEV: a
- * device the driver does not serve is not a bus and an address no driver
- * serves. The caller holds the list's semaphore, the first lock of the
+ * errno of the read, -EPROTONOSUPPORT where the read answers that or
+ * -ENODEV: a device the driver does not serve is not a bus and an address no
+ * driver serves. The caller holds the list's semaphore, the first lock of the
  * order read_door names.
  */
 static int nxs_core_door(u16 bus, u16 addr, struct nxs_csi2_core **door,
@@ -2527,8 +2527,12 @@ static void nxs_core_release(void *data)
 /*
  * The header's identity, release and door, its counts and its region
  * table, into the core. -ENODEV for a door this core does not read: no
- * MAP_ID of the interface, a release of another MAJOR, a device's main door,
- * or counts and regions past the layout.
+ * MAP_ID of the interface, a release of a later MAJOR, a device's main door,
+ * or counts and regions past the layout. -EPROTONOSUPPORT for a release of
+ * an earlier MAJOR: the nxs tool updates an NXS Pod of one when it brings
+ * the port up, after the probe, so the adapter keeps the camera and reads
+ * the door again. An NXS Pod of release 1.2 serves no RELEASE, and its cell
+ * reads 0.
  */
 static int nxs_core_take_header(struct nxs_csi2_core *core, const u8 *hdr)
 {
@@ -2546,7 +2550,17 @@ static int nxs_core_take_header(struct nxs_csi2_core *core, const u8 *hdr)
 	}
 	for (i = 0; i < ARRAY_SIZE(core->release); i++)
 		core->release[i] = hdr[NXS_MAP_REG_RELEASE + i];
-	if (core->release[0] != NXS_CORE_LAYOUT_MAJOR) {
+	if (core->release[0] < NXS_CORE_LAYOUT_MAJOR) {
+		/* Every open and every format ask reads such a door: the log says it once. */
+		if (!core->earlier)
+			dev_warn(dev, "camera door at 0x%02x: release %u.%u.%u, and this driver of release %s reads MAJOR %u: update the device with nxs compose, and the door is read again\n",
+				 addr, core->release[0], core->release[1], core->release[2],
+				 NXS_VERSION, NXS_CORE_LAYOUT_MAJOR);
+		core->earlier = true;
+		return -EPROTONOSUPPORT;
+	}
+	core->earlier = false;
+	if (core->release[0] > NXS_CORE_LAYOUT_MAJOR) {
 		dev_err(dev, "camera door at 0x%02x: release %u.%u.%u of another MAJOR, this driver of release %s reads MAJOR %u at any MINOR\n",
 			addr, core->release[0], core->release[1], core->release[2], NXS_VERSION,
 			NXS_CORE_LAYOUT_MAJOR);
@@ -2789,7 +2803,8 @@ static int nxs_core_parse_desc(struct nxs_csi2_core *core, unsigned int personal
  * DESCRIPTOR_EPOCH brackets the description: a description that moved
  * while it was read is read again. A door that does not answer returns
  * the bus error, which nxs_csi2_core_unanswered() tells; a door this core
- * does not read returns -ENODEV; a door that is not ready, with no
+ * does not read returns -ENODEV, one of an earlier MAJOR
+ * -EPROTONOSUPPORT; a door that is not ready, with no
  * description or no personality yet, a pod whose camera personality has not
  * loaded, returns -ENOENT; a description that does not decode returns
  * -EBADMSG. The modes stand as the door serves them, less a mode of a data

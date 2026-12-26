@@ -25,8 +25,8 @@
  *
  * A camera door whose node carries aliensense,modes, the camera's declared
  * mode, binds whether or not a pod answers at it, so a port's capture chain
- * binds with the links it has. While no pod answers, or the map serves no
- * mode yet, the door reports the declared mode, offers no row control and
+ * binds with the links it has. While no pod answers, the map serves no mode
+ * yet, or the pod is of an earlier MAJOR, the door reports the declared mode, offers no row control and
  * fails its stream start with ENODEV. The map is read once a pod answers, at
  * the first open of the node, format ask or stream start that finds it. The
  * door makes its row controls at the first open or stream start that finds
@@ -1333,12 +1333,13 @@ free:
 /* ---- the mode and the stream ----------------------------------------- */
 
 /*
- * No pod answers at the door, or its map serves no mode yet: a pod answers
- * once its link is up and its personality runs.
+ * No pod answers at the door, its map serves no mode yet, or it is of an
+ * earlier MAJOR: a pod answers once its link is up and its personality runs,
+ * and the host tool updates it when it brings the port up.
  */
 static bool nxs_empty(int err)
 {
-	return nxs_csi2_core_unanswered(err) || err == -ENOENT;
+	return nxs_csi2_core_unanswered(err) || err == -ENOENT || err == -EPROTONOSUPPORT;
 }
 
 /*
@@ -1561,8 +1562,13 @@ static int nxs_stream_on(struct nxs_csi2 *priv)
 	struct nxs_csi2_status status;
 	int err;
 
-	err = nxs_ensure_map(priv);
-	if (err == NXS_DOOR_EMPTY) {
+	err = nxs_take_map(priv);
+	if (err == -EPROTONOSUPPORT) {
+		dev_err(dev, "the device at 0x%02x is of an earlier release: update it with nxs compose\n",
+			priv->client->addr);
+		return -ENODEV;
+	}
+	if (nxs_empty(err)) {
 		dev_err(dev, "no NXS Pod answers at 0x%02x: the link has no camera to stream\n",
 			priv->client->addr);
 		return -ENODEV;
@@ -1989,20 +1995,23 @@ static int nxs_read_map(struct nxs_csi2 *priv)
 	struct device *dev = &priv->client->dev;
 	u8 addr = priv->client->addr;
 	const char *why;
+	int tree;
 	int err;
 
 	err = nxs_attach(priv, false);
 	if (!nxs_empty(err))
 		return err;
-	why = err == -ENOENT ? "serves no mode" : "does not answer";
+	why = err == -ENOENT ? "serves no mode" :
+	      err == -EPROTONOSUPPORT ? "is of an earlier release" : "does not answer";
 	if (!device_property_present(dev, "aliensense,modes"))
 		return dev_err_probe(dev, -EPROBE_DEFER, "camera door at 0x%02x %s%s\n", addr, why,
-				     err == -ENOENT ? ": bring the port up with nxs" : "");
-	err = nxs_read_tree(priv);
-	if (err)
-		return err;
-	dev_info(dev, "camera door at 0x%02x %s: the declared mode %ux%u until an NXS Pod answers\n", addr,
-		 why, priv->cur->mode->width, priv->cur->mode->height);
+				     nxs_csi2_core_unanswered(err) ? "" : ": bring the port up with nxs");
+	tree = nxs_read_tree(priv);
+	if (tree)
+		return tree;
+	dev_info(dev, "camera door at 0x%02x %s: the declared mode %ux%u until %s\n", addr, why,
+		 priv->cur->mode->width, priv->cur->mode->height,
+		 err == -EPROTONOSUPPORT ? "it is updated" : "an NXS Pod answers");
 
 	return 0;
 }

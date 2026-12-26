@@ -399,14 +399,14 @@ static void test_probe_takes_a_later_minor(void)
 	}
 }
 
-static void test_probe_refuses_another_major(void)
+static void test_probe_refuses_a_later_major(void)
 {
 	static const u8 other[][2] = { { OWN_MAJOR + 1, OWN_MINOR }, { OWN_MAJOR + 1, OWN_MINOR + 1 },
-				       { 0, OWN_MINOR } };
+				       { 0xff, 0 } };
 	char line[96];
 	unsigned int i;
 
-	begin("probe refuses a door of another MAJOR with ENODEV and names both releases");
+	begin("probe refuses a door of a later MAJOR with ENODEV and names both releases");
 	for (i = 0; i < ARRAY_SIZE(other); i++) {
 		serve(0x1000, 256, 0, 0, false);
 		door.map[NXS_MAP_REG_RELEASE] = other[i][0];
@@ -417,6 +417,44 @@ static void test_probe_refuses_another_major(void)
 		snprintf(line, sizeof(line),
 			 "camera door at 0x31: release %u.%u.0 of another MAJOR, this driver of release %s reads MAJOR %u",
 			 other[i][0], other[i][1], NXS_VERSION, OWN_MAJOR);
+		CHECK(kstub_log_holds(line));
+		check_lock();
+	}
+}
+
+/* An NXS Pod of release 1.2 at the door: it serves no RELEASE, and the cell reads 0. False: updated to the header's release. */
+static void serve_an_earlier_major(bool earlier)
+{
+	put32(door.map + NXS_MAP_REG_RELEASE, earlier ? 0 : NXS_RELEASE_VALUE);
+}
+
+static void test_a_door_of_an_earlier_major_is_read_again_once_it_was_updated(void)
+{
+	static const u8 earlier[][3] = { { 0, 0, 0 }, { OWN_MAJOR - 1, OWN_MINOR, 0 }, { OWN_MAJOR - 1, 0xff, 0xff } };
+	char line[128];
+	unsigned int i;
+
+	begin("a door of an earlier MAJOR answers EPROTONOSUPPORT, named once, and reads once it was updated");
+	for (i = 0; i < ARRAY_SIZE(earlier); i++) {
+		serve(0x1000, 256, 0, 0, false);
+		memcpy(door.map + NXS_MAP_REG_RELEASE, earlier[i], sizeof(earlier[i]));
+		kstub_log_clear();
+		CHECK(nxs_csi2_core_init(&core, &door.client) == -EPROTONOSUPPORT);
+		CHECK(!core.read && !core.param_count && !core.door.layout.header);
+		snprintf(line, sizeof(line),
+			 "camera door at 0x31: release %u.%u.%u, and this driver of release %s reads MAJOR %u: update the device with nxs compose",
+			 earlier[i][0], earlier[i][1], earlier[i][2], NXS_VERSION, OWN_MAJOR);
+		CHECK(kstub_log_holds(line));
+		/* A door still of the earlier MAJOR says nothing again. */
+		kstub_log_clear();
+		CHECK(nxs_csi2_core_init(&core, &door.client) == -EPROTONOSUPPORT);
+		CHECK(!kstub_log_holds("camera door at 0x31: release"));
+		serve_an_earlier_major(false);
+		CHECK(nxs_csi2_core_init(&core, &door.client) == 0);
+		CHECK(core.read && core.param_count > 0);
+		/* One that went back to it does. */
+		memcpy(door.map + NXS_MAP_REG_RELEASE, earlier[i], sizeof(earlier[i]));
+		CHECK(nxs_csi2_core_init(&core, &door.client) == -EPROTONOSUPPORT);
 		CHECK(kstub_log_holds(line));
 		check_lock();
 	}
@@ -2324,6 +2362,32 @@ static void test_a_door_the_driver_does_not_serve_never_answers_enodev(void)
 	check_lock();
 }
 
+static void test_no_window_runs_at_a_pod_of_an_earlier_major(void)
+{
+	struct nxs_door_commit request = asked_request(0x31, 1);
+	struct nxs_door_commit answer;
+	unsigned int i;
+
+	begin("a device of an earlier MAJOR takes no window at either door and no write, until it was updated");
+	probe_unread();
+	door.silent = false;
+	serve_an_earlier_major(true);
+	CHECK(nxs_csi2_core_door_commit(&request, unread_gain, &answer) == -EPROTONOSUPPORT);
+	request.addr = 0x30;
+	CHECK(nxs_csi2_core_door_commit(&request, unread_gain, &answer) == -EPROTONOSUPPORT);
+	CHECK(door.log_count > 0 && locked_transfers(0) == 0 && answer.state == 0);
+	for (i = 0; i < door.log_count; i++)
+		CHECK(door.log[i].read);
+	CHECK(!adapter_core(&door.client)->read);
+	serve_an_earlier_major(false);
+	request.addr = 0x31;
+	CHECK(nxs_csi2_core_door_commit(&request, unread_gain, &answer) == 0);
+	CHECK(answer.state == NXS_MAP_STATE_READY && fake_door_cell(&door, 0, 2) == 1200);
+	adapter_remove(&door.client);
+	kstub_properties_clear();
+	check_lock();
+}
+
 static void test_a_pods_main_door_takes_a_window_while_its_camera_door_serves_no_personality(void)
 {
 	struct nxs_door_commit request = asked_request(0x30, 1);
@@ -2801,6 +2865,62 @@ static void test_an_asked_window_during_the_row_controls_build_reads_no_row(void
 	adapter_remove(&door.client);
 	check_lock();
 	kstub_properties_clear();
+}
+
+static void test_a_camera_of_an_earlier_major_binds_and_streams_once_it_was_updated(void)
+{
+	struct v4l2_mbus_framefmt fmt;
+	unsigned int i;
+
+	begin("a camera door of an earlier MAJOR binds on its declared mode, streams nothing, and streams once it was updated");
+	probe_unread();
+	adapter_remove(&door.client);
+	door.silent = false;
+	serve_an_earlier_major(true);
+	fake_door_clear_log(&door);
+	kstub_log_clear();
+	if (adapter_probe(&door.client)) {
+		CHECK(!"a camera door of an earlier MAJOR binds");
+		kstub_properties_clear();
+		return;
+	}
+	CHECK(kstub_log_holds("is of an earlier release: the declared mode 1032x776 until it is updated"));
+	CHECK(!adapter_core(&door.client)->read);
+	CHECK(adapter_get_fmt(&door.client, &fmt) == 0);
+	CHECK(fmt.width == 1032 && fmt.height == 776);
+	CHECK(adapter_s_stream(&door.client, true) == -ENODEV && !adapter_streaming(&door.client));
+	CHECK(kstub_log_holds("the device at 0x31 is of an earlier release: update it with nxs compose"));
+	CHECK(!kstub_log_holds("no NXS Pod answers"));
+	for (i = 0; i < door.log_count; i++)
+		CHECK(door.log[i].read);
+	serve_an_earlier_major(false);
+	CHECK(adapter_s_stream(&door.client, true) == 0 && adapter_streaming(&door.client));
+	CHECK(adapter_core(&door.client)->read && adapter_core(&door.client)->param_count > 0);
+	CHECK(adapter_s_stream(&door.client, false) == 0);
+
+	begin("a camera door read once whose device then answers as an earlier MAJOR keeps its mode, and streams nothing");
+	serve_an_earlier_major(true);
+	door.epoch++;
+	door.map[NXS_MAP_REG_DESCRIPTOR_EPOCH] = door.epoch;
+	fake_door_clear_log(&door);
+	CHECK(adapter_get_fmt(&door.client, &fmt) == 0 && fmt.width == 1032 && fmt.height == 776);
+	CHECK(!adapter_core(&door.client)->read);
+	CHECK(adapter_s_stream(&door.client, true) == -ENODEV && !adapter_streaming(&door.client));
+	for (i = 0; i < door.log_count; i++)
+		CHECK(door.log[i].read);
+	serve_an_earlier_major(false);
+	CHECK(adapter_s_stream(&door.client, true) == 0 && adapter_streaming(&door.client));
+	CHECK(adapter_s_stream(&door.client, false) == 0);
+	adapter_remove(&door.client);
+	kstub_properties_clear();
+
+	begin("a camera door of an earlier MAJOR with no declared mode defers its probe, one of a later MAJOR is refused");
+	serve(0x1000, 256, 0, 0, false);
+	serve_an_earlier_major(true);
+	CHECK(adapter_probe(&door.client) == -EPROBE_DEFER);
+	door.map[NXS_MAP_REG_RELEASE] = OWN_MAJOR + 1;
+	CHECK(adapter_probe(&door.client) == -ENODEV);
+	check_lock();
 }
 
 static void test_door_silent_at_the_open_makes_its_row_controls_at_the_next(void)
@@ -4263,7 +4383,8 @@ int main(int argc, char **argv)
 	test_probe_writes_nothing_for_one_page();
 	test_probe_gates_the_door();
 	test_probe_takes_a_later_minor();
-	test_probe_refuses_another_major();
+	test_probe_refuses_a_later_major();
+	test_a_door_of_an_earlier_major_is_read_again_once_it_was_updated();
 	test_probe_skips_a_record_of_a_type_it_does_not_know();
 	test_probe_refuses_a_stray_record_past_the_description();
 	test_probe_skips_a_stray_record_of_length_0_by_its_head();
@@ -4336,6 +4457,7 @@ int main(int argc, char **argv)
 	test_a_door_that_does_not_read_answers_the_errno_of_its_read();
 	test_a_door_whose_read_is_dropped_is_read_again_at_the_next_request();
 	test_a_door_the_driver_does_not_serve_never_answers_enodev();
+	test_no_window_runs_at_a_pod_of_an_earlier_major();
 	test_a_pods_main_door_takes_a_window_while_its_camera_door_serves_no_personality();
 	test_a_request_during_a_reread_finds_the_door_read();
 	test_passive_rows_take_a_doors_controls();
@@ -4345,6 +4467,7 @@ int main(int argc, char **argv)
 	test_door_quiet_at_probe_makes_its_row_controls_at_the_open();
 	test_door_read_at_a_format_ask_makes_its_row_controls_at_the_open();
 	test_door_quiet_at_probe_makes_its_row_controls_at_the_stream_start();
+	test_a_camera_of_an_earlier_major_binds_and_streams_once_it_was_updated();
 	test_door_silent_at_the_open_makes_its_row_controls_at_the_next();
 	test_door_build_holds_the_rows_still_for_another_client();
 	test_an_asked_window_during_the_row_controls_build_reads_no_row();
